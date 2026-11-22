@@ -1,0 +1,514 @@
+import SwiftUI
+import AppKit
+
+struct SheetHost: View {
+    @EnvironmentObject var model: AppModel
+    let sheet: Sheet
+    var body: some View {
+        Group {
+            switch sheet {
+            case .settings: SettingsSheet()
+            case .restore: RestoreSheet()
+            case .help: HelpSheet()
+            case .editProject(let cwd): EditProjectSheet(cwd: cwd)
+            case .closed(_, let text): ClosedTextSheet(text: text)
+            case .share(let project): ShareSheet(project: project)
+            case .welcome: WelcomeSheet()
+            case .primer: TerminalPrimer()
+            }
+        }
+        .foregroundColor(T.text)
+        .background(T.panel)
+    }
+}
+
+/// Modal chrome: title, intro, scrolling body, footer.
+struct Modal<Content: View, Footer: View>: View {
+    let title: String, intro: String
+    var width: CGFloat = 560
+    @ViewBuilder var content: () -> Content
+    @ViewBuilder var footer: () -> Footer
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title).font(.system(size: 21, weight: .heavy)).kerning(-0.4)
+                Text(intro).font(.system(size: 13)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 24).padding(.top, 22).padding(.bottom, 12)
+            ScrollView { VStack(alignment: .leading, spacing: 18) { content() }.padding(.horizontal, 24).padding(.bottom, 16) }
+            Rectangle().fill(T.line).frame(height: 1)
+            HStack(spacing: 10) { footer() }.padding(.horizontal, 24).padding(.vertical, 14)
+        }
+        .frame(width: width)
+        .frame(minHeight: 260, maxHeight: 720)
+    }
+}
+
+struct SetSection<Content: View>: View {
+    let title: String
+    var text: String? = nil
+    @ViewBuilder var content: () -> Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.system(size: 14, weight: .bold))
+            if let text { Text(text).font(.system(size: 12.5)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true) }
+            content()
+        }
+    }
+}
+
+struct RowCard<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+    var body: some View {
+        HStack(spacing: 10) { content() }
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 12).fill(T.panel2))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(T.line, lineWidth: 1))
+    }
+}
+
+// MARK: - Settings
+
+struct SettingsSheet: View {
+    @EnvironmentObject var model: AppModel
+    @AppStorage("menuBar") private var menuBar = true
+    @Environment(\.dismiss) private var dismiss
+    @State private var closed: [JSON] = []
+    var body: some View {
+        let rules = (model.settings["answerRules"] as? [JSON]) ?? []
+        Modal(title: "Settings", intro: "How Clutch Lab looks and behaves. Changes save right away.") {
+            SetSection(title: "Appearance") {
+                Picker("", selection: $model.appearance) { Text("Light").tag("light"); Text("Dark").tag("dark"); Text("Match my Mac").tag("system") }
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 320)
+            }
+            SetSection(title: "You", text: "Your avatar and name, ready for share cards so you don’t upload them each time. They stay on this Mac.") {
+                YouEditor()
+            }
+            SetSection(title: "Menu bar") {
+                Toggle(isOn: $menuBar) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Show Clutch Lab in the menu bar").font(.system(size: 13, weight: .semibold))
+                        Text("Find a session, see what’s live and jump to its window from the top of your screen, without opening the app.").font(.system(size: 12)).foregroundColor(T.muted)
+                    }
+                }.toggleStyle(.checkbox)
+            }
+            SetSection(title: "Reopening sessions") {
+                Toggle(isOn: Binding(get: { (model.settings["keepFullHistory"] as? Bool) ?? true },
+                                     set: { model.setSetting("keepFullHistory", $0, toast: $0 ? "Reopened sessions will keep their full conversation" : "Reopened sessions may auto-compact again") })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Keep the full conversation (don’t auto-compact)").font(.system(size: 13, weight: .semibold))
+                        Text("Claude Code can compact a session automatically when you come back to it, which loses detail. With this on, sessions opened from Clutch Lab stay intact; you can still type /compact yourself.").font(.system(size: 12)).foregroundColor(T.muted)
+                    }
+                }.toggleStyle(.checkbox)
+            }
+            SetSection(title: "Catch me up") {
+                Toggle(isOn: Binding(get: { (model.settings["catchMeUp"] as? Bool) ?? true },
+                                     set: { model.setSetting("catchMeUp", $0, toast: $0 ? "Catch me up is on" : "Catch me up is off") })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Write short “where was I” notes for each session").font(.system(size: 13, weight: .semibold))
+                        Text("Uses your own Claude Code on this Mac (the same account you already use) to summarize a session in three short lines. Nothing goes anywhere else.").font(.system(size: 12)).foregroundColor(T.muted)
+                    }
+                }.toggleStyle(.checkbox)
+            }
+            SetSection(title: "Startup questions", text: "Some Terminal setups ask a question when a window starts. The first time, you answer it; Clutch Lab can remember that answer and reminds you each time it uses it. It never remembers or answers anything that looks sensitive (passwords, deleting, sudo).") {
+                if rules.isEmpty { Text("Nothing remembered yet. When a question comes up, you’ll get the option.").font(.system(size: 12.5)).foregroundColor(T.muted) }
+                ForEach(rules.indices, id: \.self) { i in
+                    let r = rules[i]
+                    RowCard {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(r["label"] as? String ?? "").font(.system(size: 13, weight: .semibold))
+                            Text("Answer “\(r["answer"] as? String ?? "")” · \(scopeText(r["scope"] as? String ?? ""))").font(.system(size: 12)).foregroundColor(T.muted)
+                        }
+                        Spacer()
+                        Quick(label: "Forget") { Answers.remove(r["id"] as? String ?? ""); model.revision += 1; model.show("Forgotten. You’ll be asked next time") }
+                    }
+                }
+                DisclosureGroup {
+                    Text("Run this once in Terminal: `compaudit | xargs chmod g-w`. It stops other accounts on this Mac from changing zsh’s folders. zsh still checks every time, so you’d be warned if it ever comes back.")
+                        .font(.system(size: 12)).foregroundColor(T.muted).textSelection(.enabled)
+                } label: { Text("Make zsh’s “insecure directories” question go away for good").font(.system(size: 12.5)).foregroundColor(T.muted) }
+            }
+            SetSection(title: "Windows from your restart", text: "Terminal windows macOS reopened after a restart. Restore them, leave them alone, or close the ones you don’t need.") {
+                Quick(label: "Review windows") { model.sheet = .restore }
+            }
+            SetSection(title: "Recently closed", text: "When Clutch Lab closes a window for you, it keeps a copy of the window’s text here (last 30, only on this Mac).") {
+                if closed.isEmpty { Text("Nothing closed yet.").font(.system(size: 12.5)).foregroundColor(T.muted) }
+                ForEach(closed.indices, id: \.self) { i in
+                    let c = closed[i]
+                    RowCard {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(nonEmpty(c["window"] as? String) ?? "Terminal window").font(.system(size: 13, weight: .semibold))
+                            Text("Closed \(friendlyDay(Date(timeIntervalSince1970: c["at"] as? Double ?? 0)))" + ((c["folder"] as? String).flatMap(nonEmpty).map { " · 📁 " + ($0 == "~" ? "Home folder" : $0) } ?? ""))
+                                .font(.system(size: 12)).foregroundColor(T.muted)
+                            Text(c["preview"] as? String ?? "").font(.system(size: 12)).foregroundColor(T.muted).lineLimit(1)
+                        }
+                        Spacer()
+                        Quick(label: "View text") {
+                            if let id = c["id"] as? String, let t = Live.shared.closedText(id) { model.sheet = .closed(id, t) } else { model.show("That copy isn’t there anymore.") }
+                        }
+                    }
+                }
+            }
+            LicenseSection()
+            SetSection(title: "Your privacy") {
+                Text("🔒 Your conversations never leave this Mac. Clutch Lab shows you what Claude Code already saves here, and keeps only your own labels (favorites, names, colors) in ~/.clutch, readable by you only.")
+                    .font(.system(size: 12.5)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+            }
+        } footer: {
+            Spacer()
+            PrimaryButton(label: "Done") { dismiss(); model.refresh() }.keyboardShortcut(.defaultAction)
+        }
+        .onAppear { closed = Live.shared.closed }
+    }
+    func scopeText(_ scope: String) -> String {
+        scope == "all" ? "Every session" : "Only in " + (model.all.first { $0.cwd == scope }?.project ?? Names.folder(scope))
+    }
+}
+
+// MARK: - Restore after a restart
+
+struct RestoreSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var plan: [Live.PlanRow]?
+    @State private var picks: [String: String] = [:]      // tty -> session id ("" = don't restore)
+    @State private var sent: [String: String] = [:]       // tty -> what happened
+    @State private var confirmClose: String?
+    @State private var live = 0
+    var body: some View {
+        Modal(title: "Restore after your computer restarted",
+              intro: "When your Mac restarted, it reopened these Terminal windows with their old text, but Claude isn’t running in them. Restoring picks each session back up in that same window, in the right folder, with the full conversation. Not sure? Use Show window to peek first, or restore one at a time.", width: 640) {
+            if let plan {
+                if plan.isEmpty { Text("No old Claude windows found. Everything is either live or closed.").foregroundColor(T.muted).padding(.vertical, 12) }
+                ForEach(Array(plan.enumerated()), id: \.element.id) { i, r in
+                    if r.leftAlone && !plan.prefix(i).contains(where: \.leftAlone) {
+                        Text("LEFT ALONE · NOT COUNTED IN THE BANNER").font(.system(size: 11, weight: .bold)).kerning(1.2).foregroundColor(T.muted).padding(.top, 6)
+                    }
+                    row(r)
+                }
+                Text("Remembered startup answers: \(((model.settings["answerRules"] as? [JSON]) ?? []).count)").font(.system(size: 12)).foregroundColor(T.muted)
+            } else {
+                HStack { ProgressView(); Text("Looking at your Terminal windows…").foregroundColor(T.muted) }.padding(.vertical, 20)
+            }
+        } footer: {
+            Text("\(live) session\(live == 1 ? " is" : "s are") already live and won’t be touched.").font(.system(size: 12)).foregroundColor(T.muted)
+            Spacer()
+            PrimaryButton(label: "Done", primary: false) { done() }
+            PrimaryButton(label: goLabel, disabled: chosen.isEmpty || duplicate) { restoreAll() }.keyboardShortcut(.defaultAction)
+        }
+        .onAppear(perform: load)
+    }
+
+    var chosen: [(tty: String, sid: String)] { (plan ?? []).filter { sent[$0.tty] == nil }.compactMap { r in (picks[r.tty]).flatMap(nonEmpty).map { (r.tty, $0) } } }
+    var duplicate: Bool { Set(chosen.map(\.sid)).count != chosen.count }
+    var goLabel: String { duplicate ? "Same session picked twice" : chosen.isEmpty ? "Nothing to restore" : "Restore \(chosen.count) window\(chosen.count == 1 ? "" : "s")" }
+
+    func load() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Live.shared.restorePlan(), l = Running.shared.sessions().count
+            DispatchQueue.main.async {
+                plan = p; live = l
+                for r in p { picks[r.tty] = r.leftAlone ? "" : (r.sid ?? "") }
+            }
+        }
+    }
+
+    @ViewBuilder func row(_ r: Live.PlanRow) -> some View {
+        let pick = picks[r.tty] ?? ""
+        let done = sent[r.tty]
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Text("🪟 \(r.window.isEmpty ? "Terminal window" : r.window)").font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                if let f = r.folder { Text("📁 \(f == "~" ? "Home folder" : f)").font(.system(size: 12.5)).foregroundColor(T.muted) }
+                if let at = r.restoredAt { Text("↻ Reopened after restart · \(at)").font(.system(size: 12)).foregroundColor(T.muted).lineLimit(1).help("macOS reopened this window when your computer restarted") }
+            }
+            Picker("", selection: Binding(get: { pick }, set: { v in
+                picks[r.tty] = v
+                if !v.isEmpty && r.leftAlone { Live.shared.setLeftAlone([r.tty], undo: true) }
+            })) {
+                Text("Don’t restore this window").tag("")
+                if !r.candidates.isEmpty {
+                    Section("Sessions from \(r.folder ?? "this folder")") { ForEach(r.candidates, id: \.self) { c in Text(title(c)).tag(c) } }
+                }
+                Section(r.candidates.isEmpty ? "Your sessions" : "Other sessions") {
+                    ForEach(model.all.filter { !$0.running && !r.candidates.contains($0.id) }.sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }) { s in
+                        Text("\(s.title) · \(s.project)").tag(s.id)
+                    }
+                }
+            }
+            .labelsHidden().disabled(done != nil)
+            if let done { Text(done).font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.live) }
+            else {
+                Text(pick.isEmpty ? "Won’t be restored. You can still close it, or pick a session above" : "Will restore when you click Restore below")
+                    .font(.system(size: 12)).foregroundColor(pick.isEmpty ? T.muted : T.live)
+                HStack(spacing: 6) {
+                    switch r.how {
+                    case "sure": Badge(kind: .live, text: "Matched by its conversation")
+                    case "folder": Badge(kind: .home, text: "Best guess from its folder")
+                    default: Badge(kind: .url, text: "Couldn’t tell. Pick one, or leave it")
+                    }
+                    if r.question { Badge(kind: .attn, text: r.questionAuto ? "Remembered answer will be used" : "Startup question waiting") }
+                }
+                if confirmClose == r.tty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Close this Terminal window?").font(.system(size: 13, weight: .bold))
+                        Text("Claude isn’t running in it, so nothing is stopped. Clutch Lab keeps a copy of everything in the window (Settings → Recently closed) in case you need it." + (r.sid != nil ? " Its session stays in your list, so you can pick it back up anytime." : " Anything you typed but never sent to Claude is only in that copy."))
+                            .font(.system(size: 12)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            Quick(label: "Keep it") { confirmClose = nil }
+                            Quick(label: "Close window", style: .attn) { close(r) }
+                        }
+                    }
+                    .padding(10).background(RoundedRectangle(cornerRadius: 10).fill(T.attn.opacity(0.06)))
+                } else {
+                    HStack(spacing: 6) {
+                        Quick(label: "Show window", icon: "arrow.up.right") { model.background({ try Live.shared.showTab(r.tty) }) }
+                        Quick(label: "Restore this one", icon: "play.fill") { restoreOne(r) }
+                        Quick(label: "Close window", icon: "xmark", help: "Close this Terminal window. Clutch Lab keeps a copy of its text.") { confirmClose = r.tty }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 14).fill(T.panel2))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(T.line, lineWidth: 1))
+        .opacity(r.leftAlone && pick.isEmpty ? 0.6 : 1)
+    }
+
+    func title(_ id: String) -> String { model.all.first { $0.id == id }?.title ?? "Unknown session" }
+
+    func restoreOne(_ r: Live.PlanRow) {
+        guard let sid = picks[r.tty].flatMap(nonEmpty) else { model.show("Pick which session this window should bring back first"); return }
+        DispatchQueue.global().async {
+            do { _ = try Live.shared.restore([(r.tty, sid)]); DispatchQueue.main.async { sent[r.tty] = "✓ Restoring “\(title(sid))” in this window" } }
+            catch { DispatchQueue.main.async { model.show(error.localizedDescription) } }
+        }
+    }
+    func close(_ r: Live.PlanRow) {
+        DispatchQueue.global().async {
+            do { try Live.shared.closeWindow(r.tty); DispatchQueue.main.async { sent[r.tty] = "✓ Closed. A copy of its text is in Settings → Recently closed"; confirmClose = nil; model.refresh() } }
+            catch { DispatchQueue.main.async { model.show(error.localizedDescription); confirmClose = nil } }
+        }
+    }
+    func restoreAll() {
+        let c = chosen
+        DispatchQueue.global().async {
+            do {
+                let r = try Live.shared.restore(c)
+                DispatchQueue.main.async {
+                    dismiss()
+                    model.show("Restoring \(r.count) session\(r.count == 1 ? "" : "s"), each in its own old window" + (r.skipped.isEmpty ? "" : ". Skipped \(r.skipped.count): \(r.skipped[0])"))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { model.refresh() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 14) { model.refresh() }
+                }
+            } catch { DispatchQueue.main.async { model.show(error.localizedDescription) } }
+        }
+    }
+    /// Windows set to "Don't restore" stop counting in the banner (still listed here, faded).
+    func done() {
+        let ttys = (plan ?? []).filter { sent[$0.tty] == nil && (picks[$0.tty] ?? "").isEmpty && !$0.leftAlone }.map(\.tty)
+        if !ttys.isEmpty {
+            Live.shared.setLeftAlone(ttys, undo: false)
+            model.show("Left \(ttys.count == 1 ? "that window" : "\(ttys.count) windows") alone. Find \(ttys.count == 1 ? "it" : "them") again under Settings → Windows from your restart")
+        }
+        dismiss(); model.refresh()
+    }
+}
+
+// MARK: - You: your avatar and name (shared with the share dialog)
+
+struct YouEditor: View {
+    @EnvironmentObject var model: AppModel
+    @AppStorage("card.name") private var name = ""
+    @AppStorage("card.avatar") private var emoji = ""
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            DropZone(title: "Drag a photo here", hasPicture: model.photo != nil, size: 240, square: true, circle: true,
+                     onRemove: { model.setPhoto(nil) }) { Avatar(size: 48) } onImage: { model.setPhoto($0) }
+            TextField("Your name or handle", text: $name).textFieldStyle(.roundedBorder).frame(maxWidth: 300)
+                .onChange(of: name) { v in if v.count > 22 { name = String(v.prefix(22)) } }
+            if model.photo == nil {
+                Flow(spacing: 6, lineSpacing: 6) {
+                    Text("No photo? Use").font(.system(size: 12)).foregroundColor(T.muted).frame(height: 28)
+                    chip("Initial", on: emoji.isEmpty) { emoji = "" }
+                    ForEach(["🎧", "✨", "🦋", "🌙", "🍒"], id: \.self) { e in chip(e, on: emoji == e) { emoji = e } }
+                }
+            }
+        }
+    }
+    func pick() { if let pic = CardFiles.pickImage(size: 240, square: true) { model.setPhoto(pic) } }
+    func chip(_ label: String, on: Bool, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label).font(.system(size: 13, weight: .semibold)).fixedSize().padding(.horizontal, 8).frame(height: 28)
+                .background(RoundedRectangle(cornerRadius: 8).fill(on ? T.panel : T.panel2))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(on ? T.text : T.line, lineWidth: on ? 1.5 : 1))
+        }.buttonStyle(.plain)
+    }
+}
+
+// MARK: - Edit project (display name, color, icon); nothing on disk is renamed
+
+struct EditProjectSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let cwd: String
+    @State private var name = ""
+    @State private var emoji = ""
+    @State private var color = ""
+    @State private var search = ""
+    @State private var logo: NSImage?
+    @State private var logoData: Data?
+    @State private var logoChanged = false
+    static let colors = ["#ee352e", "#ff6319", "#fccc0a", "#00933c", "#0039a6", "#b933ad", "#808183"]
+    static let starters = ["🚀","💡","🎧","🎨","📈","💰","🧪","🛠️","📦","🚚","🏠","🚗","🎬","🎵","📚","✍️","🧠","🤝","🛍️","📊","🌱","🔥","⭐","💼","🧾","🗂️","🎯","☕","🌎","🏆","🍳","❤️"]
+    var folder: String { Names.folder(cwd) }
+    var body: some View {
+        Modal(title: "Edit project", intro: "Changes how this project looks in Clutch Lab only.", width: 500) {
+            SetSection(title: "Display name") {
+                HStack(spacing: 10) {
+                    ProjectIcon(cwd: cwd, name: name.isEmpty ? folder : name, size: 32, override: color, emojiOverride: .some(emoji.isEmpty ? nil : emoji), logoOverride: .some(logo))
+                    TextField("", text: $name).textFieldStyle(.roundedBorder).font(.system(size: 15, weight: .semibold)).onSubmit(save)
+                }
+                Text("🔒 Only the name shown here changes. Your folder on your Mac stays “\(folder)”. Nothing on your computer is renamed or moved.").font(.system(size: 12)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Quick(label: "Open in Finder", icon: "folder") { model.openFolder(cwd) }
+                    Quick(label: "Copy path", icon: "doc.on.doc") { model.copy(cwd) }
+                    if name.trimmingCharacters(in: .whitespaces) != folder { Quick(label: "↺ Use the folder name") { name = folder } }
+                }
+            }
+            SetSection(title: "Color", text: "Tints every card from this project, so you can spot them while scrolling. Also colors the letter icon.") {
+                HStack(spacing: 10) {
+                    swatch("", Color.clear)
+                    ForEach(Self.colors, id: \.self) { c in swatch(c, Color(hex: c)!) }
+                }
+            }
+            SetSection(title: "Icon", text: "Use your own logo, or pick an emoji below. A logo is also used on this project’s share cards, so you only add it once.") {
+                DropZone(title: "Drag a logo here", hasPicture: logo != nil, size: 256, square: false,
+                         onRemove: { logo = nil; logoData = nil; logoChanged = true }) {
+                    ProjectIcon(cwd: cwd, name: name.isEmpty ? folder : name, size: 48, override: color, emojiOverride: .some(emoji.isEmpty ? nil : emoji), logoOverride: .some(logo))
+                } onImage: { pic in logo = pic.0; logoData = pic.1; logoChanged = true; emoji = "" }
+                HStack {
+                    Image(systemName: "magnifyingglass").foregroundColor(T.muted)
+                    TextField("Search every emoji: music, car, money…", text: $search).textFieldStyle(.plain)
+                        .onChange(of: search) { v in
+                            // an emoji typed or picked with the Mac picker: select it
+                            let t = v.trimmingCharacters(in: .whitespaces)
+                            if !t.isEmpty && t.unicodeScalars.allSatisfy({ !$0.isASCII }) { emoji = t; search = ""; dropLogo() }
+                        }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 10).fill(T.panel2))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(T.lineStrong, lineWidth: 1))
+                let list = search.isEmpty ? Self.starters : EmojiList.search(search)
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 8), spacing: 6) {
+                    if search.isEmpty {
+                        tile(on: emoji.isEmpty && logo == nil) { ProjectIcon(cwd: cwd, name: name.isEmpty ? folder : name, size: 24, override: color, emojiOverride: .some(nil), logoOverride: .some(nil)) } action: { emoji = ""; dropLogo() }
+                        if !emoji.isEmpty && !Self.starters.contains(emoji) { tile(on: logo == nil) { Text(emoji).font(.system(size: 22)) } action: {} }
+                    }
+                    ForEach(list, id: \.self) { e in tile(on: e == emoji && logo == nil) { Text(e).font(.system(size: 22)) } action: { emoji = e; dropLogo() } }
+                }
+                Text(search.isEmpty ? "Tip: in the search box, Control+⌘+Space opens the Mac emoji picker too." : list.isEmpty ? "No emoji found for “\(search)”. Try another word, like “star” or “book”." : "\(list.count == 40 ? "Top 40 matches" : "\(list.count) match\(list.count == 1 ? "" : "es")") for “\(search)”")
+                    .font(.system(size: 12)).foregroundColor(T.muted)
+            }
+        } footer: {
+            Spacer()
+            PrimaryButton(label: "Cancel", primary: false) { dismiss() }.keyboardShortcut(.cancelAction)
+            PrimaryButton(label: "Save") { save() }.keyboardShortcut(.defaultAction)
+        }
+        .onAppear {
+            name = Names.project(cwd)
+            emoji = (model.settings["lineIcons"] as? [String: String])?[cwd] ?? ""
+            color = (model.settings["projectColors"] as? [String: String])?[cwd] ?? ""
+            logo = model.logo(for: cwd)
+        }
+    }
+    func swatch(_ hex: String, _ c: Color) -> some View {
+        Button { color = hex } label: {
+            ZStack {
+                Circle().fill(hex.isEmpty ? T.panel2 : c).frame(width: 28, height: 28)
+                if hex.isEmpty { Image(systemName: "slash.circle").foregroundColor(T.muted) }
+            }
+            .overlay(Circle().stroke(color == hex ? T.text : T.line, lineWidth: color == hex ? 2.5 : 1).padding(-3))
+        }.buttonStyle(.plain).help(hex.isEmpty ? "No color" : hex)
+    }
+    func tile<V: View>(on: Bool, @ViewBuilder _ v: () -> V, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            v().frame(maxWidth: .infinity).frame(height: 40)
+                .background(RoundedRectangle(cornerRadius: 10).fill(on ? T.panel : T.panel2))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(on ? T.text : T.line, lineWidth: on ? 2 : 1))
+        }.buttonStyle(.plain)
+    }
+    func dropLogo() { if logo != nil { logo = nil; logoData = nil; logoChanged = true } }
+    func save() {
+        if logoChanged {
+            if let logo, let logoData { model.setLogo(cwd, (logo, logoData)) } else if logo == nil { model.setLogo(cwd, nil) }
+        }
+        model.saveProject(cwd: cwd, name: name, emoji: emoji, color: color)
+        dismiss()
+    }
+}
+
+// MARK: - Help
+
+struct HelpSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        Modal(title: "Getting around", intro: "Keyboard shortcuts and what the badges on cards mean.", width: 520) {
+            SetSection(title: "Shortcuts") {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
+                    ForEach([("⌘K", "Search everything"), ("↑ ↓", "Move through sessions"), ("↵", "Continue, or jump to its window if it’s open"),
+                             ("F", "Favorite"), ("R", "Rename"), ("Esc", "Clear search, or close the open session"), ("⌘R", "Refresh"), ("⌘,", "Settings"), ("?", "This help")], id: \.0) { k, v in
+                        GridRow {
+                            Text(k).font(.mono(12, .semibold)).padding(.horizontal, 7).padding(.vertical, 3)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(T.panel2)).overlay(RoundedRectangle(cornerRadius: 6).stroke(T.line, lineWidth: 1))
+                            Text(v).font(.system(size: 13))
+                        }
+                    }
+                }
+            }
+            SetSection(title: "Badges") {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 10) {
+                    GridRow { Badge(kind: .working, text: "Composing…"); Text("Claude is working. Shows what Claude says it’s doing").font(.system(size: 13)) }
+                    GridRow { Badge(kind: .attn, text: "Needs you"); Text("Waiting on your answer or approval").font(.system(size: 13)) }
+                    GridRow { Badge(kind: .live, text: "Live"); Text("Open in a window, waiting for you").font(.system(size: 13)) }
+                    GridRow { Badge(kind: .home, text: "Window waiting"); Text("Its old window is open after a restart").font(.system(size: 13)) }
+                    GridRow { Badge(kind: .urlOn, text: "localhost:3000"); Text("Its local preview is running. Click to open").font(.system(size: 13)) }
+                    GridRow { Badge(kind: .url, text: "no badge"); Text("Not running. Continue brings it right back").font(.system(size: 13)) }
+                }
+            }
+        } footer: {
+            Spacer()
+            PrimaryButton(label: "Done") { dismiss() }.keyboardShortcut(.defaultAction)
+        }
+    }
+}
+
+// MARK: - Text from a closed window
+
+struct ClosedTextSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let text: String
+    var clean: String {
+        text.components(separatedBy: "\n").map { $0.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) }.joined(separator: "\n")
+            .replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    var body: some View {
+        let t = clean
+        Modal(title: "Text from the closed window", intro: "Everything that was in the window when it closed (\(t.components(separatedBy: "\n").count) lines). It opens at the bottom, where the most recent text is.", width: 680) {
+            ScrollViewReader { p in
+                ScrollView {
+                    Text(t).font(.mono(12)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                    Color.clear.frame(height: 1).id("end")
+                }
+                .frame(height: 420)
+                .background(RoundedRectangle(cornerRadius: 12).fill(T.panel2))
+                .onAppear { p.scrollTo("end") }
+            }
+        } footer: {
+            Spacer()
+            PrimaryButton(label: "Copy all", primary: false) { model.copy(t, "Copied") }
+            PrimaryButton(label: "Done") { dismiss() }.keyboardShortcut(.defaultAction)
+        }
+    }
+}
