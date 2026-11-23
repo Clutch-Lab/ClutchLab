@@ -4,6 +4,14 @@ Thanks for buying the source code license. This is the code behind [Clutch Lab](
 
 **Please read [LICENSE.md](LICENSE.md).** In short: read it, change it and build it for yourself or your company, and don't share or resell it.
 
+## Not technical? Let Claude Code do it
+
+Open this folder in Claude Code and say:
+
+> Build and install Clutch Lab for me.
+
+It follows the steps in [CLAUDE.md](CLAUDE.md): checks your Mac, installs Apple's free build tools if needed, builds the app and puts it in your Applications folder. It explains each step as it goes.
+
 ## Build it
 
 You need a Mac with macOS 13.3 or later and Apple's free Xcode, or just its command-line tools (`xcode-select --install`).
