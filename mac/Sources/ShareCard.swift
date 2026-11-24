@@ -419,6 +419,7 @@ struct ShareSheet: View {
     @State private var data: ActivityData?
     @State private var loadedFor: String? = "-"
     @State private var currentProject: String?
+    @State private var tip: String?                         // what to do next, shown in the sheet (toasts hide behind it)
 
     var body: some View {
         HStack(spacing: 0) {
@@ -558,13 +559,23 @@ struct ShareSheet: View {
 
     var footer: some View {
         VStack(spacing: 10) {
+            if let tip {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill").foregroundColor(T.live)
+                    Text(tip).font(.system(size: 13, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.gold.opacity(0.16)))
+                .transition(.opacity)
+            }
             HStack(spacing: 8) {
                 socialButton("X", "Copies the image and opens a new post on X") { social("x") }
                 socialButton("LinkedIn", "Copies the image and opens a new LinkedIn post") { social("linkedin") }
                 socialButton("Instagram", "Saves the image to post from your phone") { social("instagram") }
             }
             HStack(spacing: 8) {
-                Quick(label: "Copy image", icon: "doc.on.doc") { if copyImage() { model.show("Image copied. Paste it into a post or message") } }
+                Quick(label: "Copy image", icon: "doc.on.doc") { if copyImage() { tip = "Image copied. Paste it into a post or message with ⌘V." } }
                 Quick(label: "Save", icon: "arrow.down.to.line") { save() }
                 Quick(label: "More…", icon: "square.and.arrow.up") { shareMenu() }
                 Spacer()
@@ -654,13 +665,15 @@ struct ShareSheet: View {
     /// Websites can't attach images to X or LinkedIn posts, so (like most desktop apps) copy the image,
     /// open a ready post, and the person pastes with ⌘V.
     @MainActor func social(_ net: String) {
-        if net == "instagram" { if save() { model.show("Saved. AirDrop it to your phone, then post it on Instagram. It’s already sized for the feed") }; return }
+        if net == "instagram" { if save() { tip = "Saved. AirDrop it to your phone, then post it on Instagram. It’s already sized for the feed." }; return }
         let ok = copyImage()
-        let when = ["30d": "the last 30 days", "7d": "the last 7 days", "yesterday": "yesterday"][o.tf] ?? "lately"
-        let caption = o.project != nil ? "What I’ve been building: \(o.name.isEmpty ? "my project" : o.name) ✨" : "My \(when) building with AI ✨"
+        let lead = ["30d": "My last 30 days", "7d": "My last 7 days", "yesterday": "Yesterday,"][o.tf] ?? "Lately,"
+        let caption = o.project != nil ? "What I’ve been building: \(o.name.isEmpty ? "my project" : o.name) ✨" : "\(lead) building with AI ✨"
         let q = caption.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
         model.openLink(net == "x" ? "https://x.com/intent/post?text=\(q)" : "https://www.linkedin.com/feed/?shareActive=true&text=\(q)")
-        model.show(ok ? "Image copied. In the \(net == "x" ? "X" : "LinkedIn") post, press ⌘V to add it" : "Couldn’t copy the image. Use Save, then attach it to the post")
+        // X and LinkedIn don't let apps attach images to a new post, so the image is on the clipboard to paste.
+        tip = ok ? "Image copied. In the \(net == "x" ? "X" : "LinkedIn") post, click the text box and press ⌘V to add it."
+                 : "Couldn’t copy the image. Use Save, then attach it to the post."
     }
 }
 

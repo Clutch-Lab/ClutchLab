@@ -9,7 +9,7 @@ cd "$HERE"
 # (macOS then can't verify it, and blocks it from controlling Terminal until it's reopened).
 FINAL="dist/Clutch Lab.app"
 APP="build/stage/Clutch Lab.app"
-VERSION="${VERSION:-1.0.1}"
+VERSION="${VERSION:-1.0.2}"
 MIN_OS="13.3"
 ENGINE=("$ROOT/native/Sources/Core.swift" "$ROOT/native/Sources/Views.swift" "$ROOT/native/Sources/Search.swift" "$ROOT/native/Sources/Live.swift")
 
