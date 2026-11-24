@@ -9,7 +9,10 @@ struct ClutchApp: App {
     @StateObject private var model = AppModel()
     @StateObject private var license = License.shared
     @AppStorage("menuBar") private var menuBar = true
-    init() { _ = AppUpdater.controller }   // starts Sparkle's daily update check at launch
+    init() {
+        _ = AppUpdater.controller   // starts Sparkle's daily update check at launch
+        DispatchQueue.main.async { Install.checkAtLaunch() }   // opened from the installer? offer to move it first
+    }
 
     var body: some Scene {
         WindowGroup("Clutch Lab", id: "main") {
@@ -90,6 +93,7 @@ struct RootView: View {
         let narrow = g.size.width < 1320
         VStack(spacing: 0) {
             SignHeader()
+            ReadyStrip()
             HStack(spacing: 0) {
                 SidebarView().frame(width: narrow ? 220 : 252)
                 Rectangle().fill(T.line).frame(width: 1)
@@ -107,6 +111,97 @@ struct RootView: View {
         .ignoresSafeArea()
         .overlay(alignment: .bottom) { ToastView().padding(.bottom, 26) }
         .sheet(item: $model.sheet) { s in SheetHost(sheet: s).environmentObject(model) }
+    }
+}
+
+// MARK: - Getting ready bar
+/// Shown right under the header until sessions are counted and Terminal windows are checked, then "Ready" for a
+/// moment. An empty spot (no Restore banner, no sessions) should never look like "nothing there" while we're still looking.
+struct ReadyStrip: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        Group {
+            if Install.fromInstaller { installer }
+            else if model.terminalWatched, let p = model.terminalProblem, model.terminalChecked { problem(p) }
+            else if !model.ready { getting }
+            else if model.justReady { done }
+        }
+        .animation(.easeInOut(duration: 0.25), value: model.ready)
+        .animation(.easeInOut(duration: 0.25), value: model.justReady)
+    }
+
+    var sessionsDone: Bool { model.firstPassDone && model.loadProgress == nil }
+    var sessionsText: String {
+        if sessionsDone { return "\(model.all.count.formatted()) session\(model.all.count == 1 ? "" : "s") found" }
+        if let p = model.loadProgress { return "Reading your sessions · \(p.done.formatted()) of \(p.total.formatted())" }
+        return "Finding your sessions"
+    }
+    var terminalText: String {
+        let n = model.terminalWindows
+        if model.terminalChecked { return n == 0 ? "No Terminal windows open" : "\(n) Terminal window\(n == 1 ? "" : "s") checked" }
+        return n > 0 ? "Checking your \(n) Terminal window\(n == 1 ? "" : "s") for sessions to restore" : "Checking your Terminal windows for sessions to restore"
+    }
+
+    var getting: some View {
+        bar(T.panel2) {
+            ProgressView().controlSize(.small).scaleEffect(0.8).frame(width: 18, height: 18)
+            Text("Getting ready…").font(.system(size: 13, weight: .bold))
+            step(sessionsDone, sessionsText)
+            if model.terminalWatched { step(model.terminalChecked, terminalText) }
+            Spacer(minLength: 8)
+            Text("Hang tight, Restore and Live show up once this is done.").font(.system(size: 12)).foregroundColor(T.muted).lineLimit(1)
+        }
+    }
+
+    var done: some View {
+        bar(T.live.opacity(0.12)) {
+            Image(systemName: "checkmark.circle.fill").font(.system(size: 14, weight: .semibold)).foregroundColor(T.live)
+            Text("Ready.").font(.system(size: 13, weight: .bold))
+            Text(model.terminalWatched ? "\(sessionsText), \(terminalText.lowercased())." : "\(sessionsText).").font(.system(size: 12.5)).foregroundColor(T.muted)
+            Spacer(minLength: 8)
+        }
+    }
+
+    var installer: some View {
+        bar(T.attn.opacity(0.10)) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 13, weight: .semibold)).foregroundColor(T.attn)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Clutch Lab is running from the installer").font(.system(size: 13, weight: .bold))
+                Text("It will disappear when you restart or eject the installer. Move it to Applications to keep it. Your sessions are safe either way.")
+                    .font(.system(size: 12)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            PrimaryButton(label: "Move to Applications") { Install.move() }
+        }
+    }
+
+    func problem(_ p: String) -> some View {
+        bar(T.attn.opacity(0.10)) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 13, weight: .semibold)).foregroundColor(T.attn)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Couldn’t check your Terminal windows for sessions to restore").font(.system(size: 13, weight: .bold))
+                Text(p).font(.system(size: 12)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if model.terminalChecking { ProgressView().controlSize(.small).scaleEffect(0.8) }
+            else { Quick(label: "Try again", icon: "arrow.clockwise") { model.recheckTerminal() } }
+        }
+    }
+
+    func step(_ ok: Bool, _ text: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "circle.dotted").font(.system(size: 11.5, weight: .semibold)).foregroundColor(ok ? T.live : T.muted)
+            Text(text).font(.system(size: 12.5)).foregroundColor(ok ? T.text : T.muted).lineLimit(1)
+        }
+    }
+
+    func bar<C: View>(_ fill: Color, @ViewBuilder _ c: () -> C) -> some View {
+        HStack(spacing: 12) { c() }
+            .padding(.horizontal, 18).padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(fill)
+            .overlay(alignment: .bottom) { Rectangle().fill(T.line).frame(height: 1) }
+            .transition(.move(edge: .top).combined(with: .opacity))
     }
 }
 
@@ -381,7 +476,7 @@ struct StatusLabel: View {
             .help("Claude is working on this right now" + (s.activityElapsed.map { " · \($0)" } ?? ""))
         }
         else if s.running { dot(T.live, "Live").help("Live in a \(s.runningIn == "desktop" ? "Claude Desktop" : "Terminal") window, waiting for you") }
-        else if s.hasHome { dot(T.goldText, "Window waiting", hollow: true).help("Its Terminal window from before is still open. Continue brings the session back there") }
+        else if s.hasHome { dot(T.goldText, "Window waiting", hollow: true).help("Its Terminal window came back after a restart. Restore picks the session back up there") }
     }
     func dot(_ c: Color, _ text: String, hollow: Bool = false) -> some View {
         HStack(spacing: 6) {
@@ -459,7 +554,7 @@ struct SidebarView: View {
         let tree = model.tree
         ScrollView {
             VStack(alignment: .leading, spacing: 2) {
-                NavRow(item: .all, title: "All sessions") { Image(systemName: "rectangle.stack") }
+                NavRow(item: .all, title: "All sessions") { Image(systemName: "rectangle.stack") }.background(OverlayScrollers())
                 NavRow(item: .attention, title: "Needs attention", alert: true) { Image(systemName: "exclamationmark.circle") }
                 NavRow(item: .favorites, title: "Favorites") { Image(systemName: "star.fill").foregroundColor(.gold) }
                 NavRow(item: .live, title: "Live now") { Circle().fill(T.live).frame(width: 8, height: 8) }
@@ -540,6 +635,11 @@ struct ProjectRow: View {
                     .help(row.fold == "shut" ? "Show what’s inside" : "Hide what’s inside")
             }
             Spacer(minLength: 2)
+            if model.inFocus(row.path) {
+                FocusPill(on: true, compact: true, iconOnly: true, help: "\(row.name) is in focus. Click to minimize its windows") { model.toggleFocus(row.path) }
+            } else if hover && (model.hasOpenWindows(row.path) || row.group) {
+                FocusPill(on: false, compact: true, help: "Show \(row.name)’s open sessions and minimize every other window") { model.toggleFocus(row.path) }
+            }
             if hover && !row.group {
                 IconButton(icon: "pencil", help: "Rename or choose an emoji (display only)") { model.sheet = .editProject(row.path) }
                 IconButton(icon: row.pinned ? "pin.fill" : "pin", help: row.pinned ? "Unpin" : "Pin to top") { model.togglePin(row.path) }
@@ -554,8 +654,38 @@ struct ProjectRow: View {
         .contentShape(Rectangle())
         .onTapGesture { model.query = ""; model.sidebar = item }
         .onHover { hover = $0 }
+        .contextMenu {
+            Button(model.inFocus(row.path) ? "Take Out of Focus" : model.focus.isEmpty ? "Focus on \(row.name)" : "Add \(row.name) to Focus") { model.toggleFocus(row.path) }
+            Button("Minimize Its Windows") { model.windowsAction("minimize", row.path) }
+            if !row.group { Divider(); Button("Edit Project…") { model.sheet = .editProject(row.path) } }
+        }
         .help(row.group ? "Folder on your Mac: \(row.path)" : row.path)
     }
+}
+
+/// Thin, see-through scroll bars that only show while scrolling (macOS's "overlay" style), even when the Mac is set
+/// to always show scroll bars. Attach to something inside a ScrollView.
+struct OverlayScrollers: NSViewRepresentable {
+    final class Probe: NSView {
+        private var token: Any?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+            if token == nil {
+                token = NotificationCenter.default.addObserver(forName: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                    DispatchQueue.main.async { self?.apply() }
+                }
+            }
+        }
+        func apply() {
+            guard let sv = enclosingScrollView else { return }
+            sv.scrollerStyle = .overlay
+            sv.drawsBackground = false
+        }
+        deinit { if let token { NotificationCenter.default.removeObserver(token) } }
+    }
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ v: Probe, context: Context) { DispatchQueue.main.async { v.apply() } }
 }
 
 struct IconButton: View {
@@ -578,11 +708,10 @@ struct SessionListView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    ListToolbar()
+                    ListToolbar().background(OverlayScrollers())
                     if !model.query.isEmpty { SearchHead(count: list.count) }
                     else {
                         ViewActions()
-                        FocusBar()
                         if model.restorable > 0 { RestoreBanner() }
                     }
                     if !model.loaded {
@@ -677,14 +806,14 @@ struct ViewActions: View {
     var body: some View {
         let path: String? = { switch model.sidebar { case .project(let p), .group(let p): return p; default: return nil } }()
         if let path {
-            let inFocus = model.focus.contains { $0.path == path }
+            let inFocus = model.inFocus(path)
             HStack(spacing: 6) {
                 Quick(label: "Open in Finder", icon: "folder", help: path) { model.openFolder(path) }
                 Quick(label: "Copy path", icon: "doc.on.doc", help: "Copy \(path)") { model.copy(path) }
-                if inFocus { Quick(label: "✓ In focus", style: .on, help: "Take this project out of focus") { model.windowsAction("unfocus", path) } }
+                if inFocus { FocusPill(on: true, help: "In focus. Click to minimize this project’s windows") { model.windowsAction("unfocus", path) } }
                 else {
                     Quick(label: model.focus.isEmpty ? "Focus" : "Add to focus", icon: "viewfinder",
-                          help: model.focus.isEmpty ? "Minimize every other Terminal window and bring this project’s windows forward" : "Bring this project’s windows forward too") { model.windowsAction("focus", path) }
+                          help: model.focus.isEmpty ? "Bring every open session in this project to the front and minimize the rest" : "Bring this project’s sessions to the front too") { model.windowsAction("focus", path) }
                 }
                 Quick(label: "Minimize", icon: "minus", help: "Minimize this project’s Terminal windows") { model.windowsAction("minimize", path) }
                 Quick(label: "Share", icon: "arrowshape.turn.up.right", help: "Make a shareable card for this project") { model.sheet = .share(path) }
@@ -695,62 +824,51 @@ struct ViewActions: View {
     }
 }
 
-struct FocusBar: View {
-    @EnvironmentObject var model: AppModel
-    var body: some View {
-        if !model.focus.isEmpty {
-            HStack(spacing: 10) {
-                Image(systemName: "viewfinder").foregroundColor(Color(hex: "#9a6b00"))
-                Text("Focus").font(.system(size: 13.5, weight: .heavy)).fixedSize()
-                Flow(spacing: 6, lineSpacing: 6) {
-                ForEach(model.focus, id: \.path) { f in
-                    HStack(spacing: 5) {
-                        if let s = model.all.first(where: { $0.cwd == f.path }) { ProjectIcon(cwd: s.cwd, name: s.project, size: 18) }
-                        else { Image(systemName: "folder").font(.system(size: 11)) }
-                        Button(f.label) { model.sidebar = model.all.contains { $0.cwd == f.path } ? .project(f.path) : .group(f.path) }
-                            .buttonStyle(.plain).font(.system(size: 12.5, weight: .semibold))
-                        Button { model.windowsAction("unfocus", f.path) } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
-                            .buttonStyle(.plain).foregroundColor(T.muted).help("Take \(f.label) out of focus")
-                    }
-                    .fixedSize()
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(Capsule().fill(T.panel)).overlay(Capsule().stroke(T.line, lineWidth: 1))
-                }
-                }
-                Spacer(minLength: 4)
-                Quick(label: "Show all windows") { model.windowsAction("showall", nil) }
-            }
-            .padding(.horizontal, 14).padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 14).fill(Color.gold.opacity(0.12)))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.gold.opacity(0.35), lineWidth: 1))
-            .help("Other Terminal windows are minimized. To add a project, open it and click Add to focus.")
-        } else if model.focusHidden > 0 {
-            HStack(spacing: 10) {
-                Image(systemName: "viewfinder").foregroundColor(T.muted)
-                Text("\(model.focusHidden) window\(model.focusHidden == 1 ? "" : "s") minimized by Focus").font(.system(size: 12.5)).foregroundColor(T.muted)
-                Spacer()
-                Quick(label: "Show all windows") { model.windowsAction("showall", nil) }
-            }
-            .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 14).fill(T.panel2))
-        }
-    }
-}
-
 struct RestoreBanner: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
-        let n = model.restorable
+        let total = model.restorable
+        if let sc = model.scope {
+            // Inside a project: talk about this project's windows. Others get a quiet line, not a big banner.
+            let n = model.restorableCount(in: sc.path, inside: sc.inside)
+            let name = sc.inside ? Names.folder(sc.path) : (model.all.first { $0.cwd == sc.path }?.project ?? Names.project(sc.path))
+            let others = total - n
+            if n > 0 {
+                big(title: n == 1 ? "1 of \(name)’s windows came back after a restart" : "\(n) of \(name)’s windows came back after a restart",
+                    sub: "Claude isn’t running in \(n == 1 ? "it" : "them") yet. Restore when you’re ready to jump back in, from the card below or here.",
+                    button: "Review & restore \(n)", scope: sc.path,
+                    more: others > 0 ? "\(others) more in other projects" : nil)
+            } else if others > 0 {
+                HStack(spacing: 8) {
+                    Text("↩").font(.system(size: 12, weight: .bold)).foregroundColor(T.muted)
+                    Text("\(others) window\(others == 1 ? "" : "s") from other projects came back after a restart").font(.system(size: 12.5)).foregroundColor(T.muted)
+                    Quick(label: "Review") { model.openRestore(scope: nil) }
+                    Spacer()
+                }
+                .padding(.vertical, 2)
+            }
+        } else if total > 0 {
+            big(title: "\(total) Terminal window\(total == 1 ? "" : "s") came back after your computer restarted",
+                sub: "Claude isn’t running in \(total == 1 ? "it" : "them") yet. Restore each one when you’re ready to jump back in, from its card, or review them all here.",
+                button: "Review & restore", scope: nil, more: nil)
+        }
+    }
+
+    func big(title: String, sub: String, button: String, scope: String?, more: String?) -> some View {
         HStack(spacing: 14) {
             Text("↩").font(.system(size: 17, weight: .bold)).foregroundColor(Color(hex: "#111")).frame(width: 34, height: 34).background(Circle().fill(Color.gold))
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(n) Terminal window\(n == 1 ? "" : "s") reopened after your computer restarted").font(.system(size: 14.5, weight: .bold))
-                Text("Your Mac brought \(n == 1 ? "it" : "them") back, but Claude isn’t running in \(n == 1 ? "it" : "them") yet. Review what each one will bring back, then restore.")
-                    .font(.system(size: 13)).foregroundColor(.white.opacity(0.8)).fixedSize(horizontal: false, vertical: true)
+                Text(title).font(.system(size: 14.5, weight: .bold))
+                Text(sub).font(.system(size: 13)).foregroundColor(.white.opacity(0.8)).fixedSize(horizontal: false, vertical: true)
+                if let more {
+                    Button { model.openRestore(scope: nil) } label: {
+                        Text("\(more) · Review all →").font(.system(size: 12.5, weight: .semibold)).foregroundColor(.gold)
+                    }.buttonStyle(.plain).padding(.top, 3)
+                }
             }
             Spacer(minLength: 8)
-            Button { model.sheet = .restore } label: {
-                Text("Review & restore").font(.system(size: 13, weight: .semibold)).foregroundColor(Color(hex: "#111"))
+            Button { model.openRestore(scope: scope) } label: {
+                Text(button).font(.system(size: 13, weight: .semibold)).foregroundColor(Color(hex: "#111"))
                     .padding(.horizontal, 12).padding(.vertical, 7).background(RoundedRectangle(cornerRadius: 9).fill(.white))
             }.buttonStyle(.plain)
         }
@@ -854,9 +972,16 @@ struct SessionCard: View {
             VStack(alignment: .trailing, spacing: 8) {
                 Text(relative(s.updated)).font(.mono(12)).foregroundColor(T.muted)
                 QuickAction(s: s, hover: hover)
-                Button { model.toggleFavorite(s.id) } label: {
-                    Image(systemName: "star.fill").font(.system(size: 15)).foregroundColor(s.favorite ? .gold : T.lineStrong)
-                }.buttonStyle(.plain).help(s.favorite ? "Remove from favorites (F)" : "Add to favorites (F)")
+                // Quiet until you hover; a gold star or focus mark stays as a status.
+                HStack(spacing: 10) {
+                    if model.sessionInFocus(s.id) || ((hover || sel) && (s.canFocus || s.hasHome)) { FocusToggle(s: s) }
+                    if s.favorite || hover || sel {
+                        Button { model.toggleFavorite(s.id) } label: {
+                            Image(systemName: "star.fill").font(.system(size: 15)).foregroundColor(s.favorite ? .gold : T.lineStrong)
+                        }.buttonStyle(.plain).help(s.favorite ? "Remove from favorites (F)" : "Add to favorites (F)")
+                    }
+                }
+                .frame(height: 22)
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
@@ -868,7 +993,7 @@ struct SessionCard: View {
         .offset(y: hover ? -1 : 0)
         .animation(.easeOut(duration: 0.18), value: hover)
         .contentShape(Rectangle())
-        .onTapGesture { model.selection = s.id }
+        .onTapGesture { model.selection = model.selection == s.id ? nil : s.id }   // click again to close the details
         .onHover { hover = $0 }
         .contextMenu { CardMenu(s: s) }
         .modifier(Reorderable(enabled: custom, id: s.id))
@@ -880,12 +1005,28 @@ struct SessionCard: View {
     }
 }
 
+/// A search result's title: click to open the session inside its project (leaving the search).
+struct SearchTitle: View {
+    @EnvironmentObject var model: AppModel
+    let s: SessionItem, terms: [String]
+    @State private var hover = false
+    var body: some View {
+        Button { model.query = ""; model.sidebar = .project(s.cwd); DispatchQueue.main.async { model.selection = s.id } } label: {
+            Text(highlighted(s.title, terms)).font(.system(size: 15.5, weight: .semibold)).kerning(-0.2).lineLimit(1).underline(hover)
+        }
+        .buttonStyle(.plain).onHover { hover = $0 }.help("Open it in \(s.project)")
+    }
+}
+
 struct CardBody: View {
     let s: SessionItem, terms: [String]
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(terms.isEmpty ? AttributedString(s.title) : highlighted(s.title, terms))
-                .font(.system(size: 15.5, weight: .semibold)).kerning(-0.2).lineLimit(1)
+            if terms.isEmpty {
+                Text(s.title).font(.system(size: 15.5, weight: .semibold)).kerning(-0.2).lineLimit(1)
+            } else {
+                SearchTitle(s: s, terms: terms)
+            }
             CardMeta(s: s).padding(.top, 7)
             if !s.note.isEmpty { Text(s.note).font(.system(size: 13)).foregroundColor(T.muted).lineLimit(2).padding(.top, 8) }
             else if let about = s.summaryAbout { Text(about).font(.system(size: 13)).foregroundColor(T.muted).lineLimit(2).padding(.top, 8).help("Written by Claude") }
@@ -921,13 +1062,26 @@ struct Reorderable: ViewModifier {
     }
 }
 
+/// The project name on a card: a link to that project's page.
+struct ProjectLink: View {
+    @EnvironmentObject var model: AppModel
+    let s: SessionItem
+    @State private var hover = false
+    var body: some View {
+        Button { model.query = ""; model.sidebar = .project(s.cwd); model.selection = nil } label: {
+            Text(s.project).font(.system(size: 12.5)).foregroundColor(hover ? T.text : T.muted).underline(hover).lineLimit(1)
+        }
+        .buttonStyle(.plain).frame(height: 22).onHover { hover = $0 }.help("Open \(s.project)")
+    }
+}
+
 struct CardMeta: View {
     @EnvironmentObject var model: AppModel
     let s: SessionItem
     var body: some View {
         Flow(spacing: 12, lineSpacing: 4) {
             StatusLabel(s: s)
-            Text(s.project).font(.system(size: 12.5)).foregroundColor(T.muted).lineLimit(1).frame(height: 22)
+            ProjectLink(s: s)
             if s.source == "desktop" {
                 Label("Claude Desktop", systemImage: "display").font(.system(size: 12, weight: .medium)).foregroundColor(T.desk).frame(height: 22).fixedSize()
             }
@@ -937,6 +1091,49 @@ struct CardMeta: View {
                 }
                 .buttonStyle(.plain).fixedSize().help("This session’s @ name. Type it in another Claude session to send it a message. Click to copy")
             }
+            if let t = s.tab, let n = s.tabs {
+                Label("Tab \(t) of \(n)", systemImage: "rectangle.split.2x1").font(.system(size: 12, weight: .medium)).foregroundColor(T.muted).frame(height: 22).fixedSize()
+                    .help(s.tabMates.isEmpty ? "Shares its Terminal window with \(n - 1) other tab\(n == 2 ? "" : "s")" : "Same window as " + s.tabMates.map { "“\($0)”" }.joined(separator: ", "))
+            }
+        }
+    }
+}
+
+/// Focus toggle, everywhere it appears. Resting, it shows the state (a gold "In focus" pill, or a faint icon);
+/// hovering shows exactly what a click will do ("Focus", or "Minimize"), like Following → Unfollow.
+struct FocusPill: View {
+    let on: Bool
+    var compact = false
+    var iconOnly = false          // tight spots (sidebar): resting "on" is a small gold icon, words only on hover
+    let help: String
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        let label: String? = on ? (hover ? "Minimize" : (iconOnly ? nil : "In focus")) : (hover ? "Focus" : nil)
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: on && hover ? "minus" : "viewfinder").font(.system(size: compact ? 10 : 11.5, weight: .bold))
+                if let label { Text(label).font(.system(size: compact ? 11 : 12, weight: .semibold)) }
+            }
+            .foregroundColor(on && !hover ? (iconOnly ? T.goldText : Color(hex: "#111")!) : (hover ? T.text : T.lineStrong))
+            .padding(.horizontal, label == nil ? 2 : (compact ? 6 : 8)).padding(.vertical, 3)
+            .background(Capsule().fill(on && !hover && !iconOnly ? Color.gold : (hover ? T.panel2 : .clear)))
+            .overlay(Capsule().stroke(hover ? T.lineStrong : .clear, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain).fixedSize().onHover { hover = $0 }.help(help)
+        .animation(.easeOut(duration: 0.12), value: hover)
+    }
+}
+
+/// Focus for one session: its window in front, every other Terminal window minimized. Focusing another adds it.
+struct FocusToggle: View {
+    @EnvironmentObject var model: AppModel
+    let s: SessionItem
+    var body: some View {
+        let on = model.sessionInFocus(s.id)
+        FocusPill(on: on, help: on ? "In focus. Click to minimize its window" : model.focus.isEmpty ? "Bring this session to the front and minimize every other window" : "Bring this session to the front too") {
+            model.toggleSessionFocus(s.id)
         }
     }
 }
@@ -949,9 +1146,13 @@ struct QuickAction: View {
         if s.attention?.tty != nil { Quick(label: "Go to window", icon: "arrow.up.right", style: .attn, help: s.attention?.text ?? "") { model.focusWindow(s.id) } }
         else if s.canFocus { Quick(label: "Go to window", icon: "arrow.up.right", style: .go, help: "Bring its Terminal window to the front") { model.focusWindow(s.id) } }
         else if s.running || !s.cwdExists { EmptyView() }
-        else if s.hasHome { Quick(label: "Bring to front", icon: "arrow.up.right", help: "Bring its old window forward and pick the session back up") { model.selection = s.id; model.resume(s.id) } }
-        else if hover || model.selection == s.id {
-            Quick(label: model.resuming == s.id ? "Opening…" : "Continue", icon: "play.fill", help: "Open Terminal in the right folder and pick the session back up") { model.selection = s.id; model.resume(s.id) }
+        else if s.hasHome {
+            // Its old window came back after a restart, but Claude isn't running in it: look first, or pick it back up.
+            // One button. Peeking at the old window first is in the right-click menu (Show Window).
+            Quick(label: model.resuming == s.id ? "Restoring…" : "Restore", icon: "arrow.counterclockwise", help: "Pick the session back up in its old window. Right-click to just look at the window first") { model.selection = s.id; model.resume(s.id) }
+        }
+        else if hover || model.selection == s.id || model.resuming == s.id {
+            Quick(label: model.resuming == s.id ? "Opening…" : "Open & continue", icon: "play.fill", help: "Open Terminal in the right folder and pick the session back up") { model.selection = s.id; model.resume(s.id) }
         }
     }
 }
@@ -961,7 +1162,14 @@ struct CardMenu: View {
     let s: SessionItem
     var body: some View {
         if s.canFocus { Button("Go to Window") { model.focusWindow(s.id) } }
-        else if !s.running && s.cwdExists { Button(s.hasHome ? "Bring Window to Front" : "Continue in Terminal") { model.resume(s.id) } }
+        else if s.hasHome && !s.running && s.cwdExists {
+            Button("Show Window") { model.showHome(s.id) }
+            Button("Restore in Its Window") { model.resume(s.id) }
+        }
+        else if !s.running && s.cwdExists { Button("Open & Continue in Terminal") { model.resume(s.id) } }
+        if s.canFocus || s.hasHome || model.sessionInFocus(s.id) {
+            Button(model.sessionInFocus(s.id) ? "Take Out of Focus" : model.focus.isEmpty ? "Focus on This Session" : "Add to Focus") { model.toggleSessionFocus(s.id) }
+        }
         Button(s.favorite ? "Remove from Favorites" : "Add to Favorites") { model.toggleFavorite(s.id) }
         Button("Rename…") { model.selection = s.id; model.editingTitle = true }
         Divider()

@@ -13,10 +13,14 @@ struct SessionItem: Identifiable, Equatable {
     let id: String, title: String, autoTitle: String, project: String, folder: String, cwd: String, source: String
     let updated: Date?, started: Date?, userTurns: Int, favorite: Bool, note: String, branch: String?, cost: Double?
     let handle: String?
-    let running: Bool, working: Bool, runningIn: String?, canFocus: Bool, hasHome: Bool, cwdExists: Bool
+    let running: Bool, working: Bool, runningIn: String?, canFocus: Bool, cwdExists: Bool
+    var hasHome: Bool                                    // its old window came back after a restart (cleared at once when closed)
     let activityVerb: String?, activityElapsed: String?
     let summaryAbout: String?, summaryLeftOff: String?, summaryNext: String?, summaryAt: Double?, summaryState: String
     let hits: [Hit], urls: [LocalURL], artifacts: [ArtifactLink], webProject: Bool, attention: Attention?
+    let tab: Int?, tabs: Int?, tabMates: [String]       // shares its Terminal window with other tabs
+    let minimized: Bool                                 // its Terminal window is minimized
+    let liveSince: Date?                                // when Claude started running in it (or last changed status)
 
     init(_ v: JSON) {
         id = v["id"] as? String ?? ""
@@ -49,6 +53,9 @@ struct SessionItem: Identifiable, Equatable {
         urls = ((v["urls"] as? [JSON]) ?? []).map { LocalURL(url: $0["url"] as? String ?? "", port: $0["port"] as? Int ?? 0, state: $0["state"] as? String ?? "off", by: $0["by"] as? String ?? "") }
         artifacts = ((v["artifacts"] as? [JSON]) ?? []).map { ArtifactLink(url: $0["url"] as? String ?? "", title: $0["title"] as? String ?? "", desc: $0["desc"] as? String ?? "", versions: $0["versions"] as? Int ?? 1) }
         webProject = v["webProject"] as? Bool ?? false
+        tab = v["tab"] as? Int; tabs = v["tabs"] as? Int; tabMates = v["tabMates"] as? [String] ?? []
+        minimized = v["minimized"] as? Bool ?? false
+        liveSince = (v["liveSince"] as? Double).flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0) : nil }
         if let a = v["attention"] as? JSON {
             attention = Attention(kind: a["kind"] as? String ?? "claude", text: a["text"] as? String ?? "", tty: a["tty"] as? String, label: a["label"] as? String,
                                   options: a["options"] as? [String] ?? [], risky: a["risky"] as? Bool ?? false, remembered: a["remembered"] as? Bool ?? false)
@@ -131,6 +138,31 @@ final class AppModel: ObservableObject {
     @Published var searchInfo: JSON = [:]
     @Published var loaded = false
     @Published var restorable = 0
+    @Published var restorableIn: [String] = []        // project folder of each window to restore ("" if unknown)
+    var restoreScope: String?                         // Review & restore opened from inside this project/folder
+    /// The project or folder you're looking at, if any, and whether it means "everything inside it".
+    var scope: (path: String, inside: Bool)? {
+        switch sidebar { case .project(let p): return (p, false); case .group(let p): return (p, true); default: return nil }
+    }
+    func restorableCount(in path: String, inside: Bool) -> Int {
+        restorableIn.filter { inside ? ($0 == path || $0.hasPrefix(path + "/")) : $0 == path }.count
+    }
+    func openRestore(scope: String?) { restoreScope = scope; sheet = .restore }
+    /// Recount only the windows waiting to be restored (no full refresh), so the banner changes right away.
+    /// Its old window was closed or restored: update the card now instead of after the next full refresh.
+    func forgetHome(_ sid: String?) {
+        guard let sid else { return }
+        if let i = all.firstIndex(where: { $0.id == sid }) { all[i].hasHome = false }
+        if let i = results.firstIndex(where: { $0.id == sid }) { results[i].hasHome = false }
+    }
+    func updateRestorable() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let n = Live.shared.restorableCount
+            let alone = Live.shared.leftAlone
+            let where_ = Live.shared.restorable().filter { !alone.contains($0.key) }.map { t in t.sid.flatMap { Index.shared[$0]?.cwd } ?? "" }
+            DispatchQueue.main.async { self.restorable = n; self.restorableIn = where_ }
+        }
+    }
     @Published var focus: [FocusChip] = []
     @Published var focusHidden = 0
     @Published var toast: Toast?
@@ -147,8 +179,36 @@ final class AppModel: ObservableObject {
     }
     @Published var messagesCache: [JSON] = []
     @Published var loadProgress: (done: Int, total: Int)?   // first launch with no saved copies yet
+    // "Getting ready" bar: shown until sessions are counted and Terminal windows checked, so an empty spot never
+    // looks like "nothing there" when the app is still looking.
+    @Published var firstPassDone = false
+    @Published var terminalChecking = false
+    @Published var terminalChecked = false
+    @Published var terminalWindows = 0
+    @Published var terminalProblem: String?
+    @Published var justReady = false
+    var terminalWatched: Bool { Gate.terminal && UserDefaults.standard.bool(forKey: "welcomed") }
+    var ready: Bool { firstPassDone && loadProgress == nil && (!terminalWatched || terminalChecked) }
+    private func syncTerminalStatus() {
+        let wasReady = ready
+        let l = Live.shared
+        terminalChecking = l.homesChecking; terminalChecked = l.homesChecked
+        terminalWindows = l.homesWindows; terminalProblem = l.homesProblem
+        noteReady(wasReady)
+    }
+    private func noteReady(_ wasReady: Bool) {
+        guard !wasReady, ready, !readyAnnounced else { return }
+        readyAnnounced = true
+        justReady = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { self.justReady = false }
+    }
+    private var readyAnnounced = false
+    func recheckTerminal() {
+        terminalProblem = nil; terminalChecking = true
+        DispatchQueue.global(qos: .userInitiated).async { Live.shared.findHomes(force: true) }
+    }
 
-    struct FocusChip: Equatable { let path: String, label: String }
+    struct FocusChip: Equatable { let id: String, label: String, cwd: String }   // a session in focus
 
     private var timer: Timer?
     private var pending: DispatchWorkItem?
@@ -171,9 +231,11 @@ final class AppModel: ObservableObject {
         started = true
         applyAppearance()
         Paths.prepare()
+        Live.shared.onFront = { DispatchQueue.main.async { AppModel.bringTerminalForward() } }
+        Live.shared.onHomesChange = { [weak self] in DispatchQueue.main.async { self?.syncTerminalStatus(); self?.refreshSoon() } }
         Store.shared.load()
         Summaries.shared.load()
-        if let v = UserDefaults.standard.string(forKey: "view") { sidebar = SidebarItem.from(v) }
+        // Every launch starts on All sessions, the home page (after a restart that's where Restore makes sense).
         if UserDefaults.standard.bool(forKey: "welcomed") {
             Live.shared.start()
         } else {
@@ -182,11 +244,39 @@ final class AppModel: ObservableObject {
         }
         // Show the welcome once projects are found, so it can say where they live.
         refresh { if !UserDefaults.standard.bool(forKey: "welcomed") { self.sheet = .welcome } }
-        timer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] _ in Task { @MainActor in self?.refresh() } }
+        // Refresh every 8 seconds while you're looking; every minute when no window or menu bar panel is showing
+        // (twice as slow in Low Power Mode). Coming back to the app refreshes right away.
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in Task { @MainActor in self?.paceTick() } }
+        timer?.tolerance = 1
         installKeys()
     }
 
     // MARK: refresh
+
+    var menuOpen = false { didSet { if menuOpen { paceTick() } } }
+    private var lastRefreshAt = Date()
+
+    /// Notice when someone changes how long Claude Code keeps history (e.g. pasting the command from Your activity),
+    /// so the note updates by itself. Only the file's date is checked, so this is nearly free.
+    private var settingsStamp: Date?, settingsStampRead = false
+    func checkRetention() {
+        let path = Paths.home.appendingPathComponent(".claude/settings.json").path
+        let m = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        defer { settingsStamp = m; settingsStampRead = true }
+        guard settingsStampRead, m != settingsStamp, var a = activity else { return }
+        let (days, by) = Activity.retention()
+        guard days != a.retentionDays || by != a.retentionBy else { return }
+        a.retentionDays = days; a.retentionBy = by; activity = a
+        show(days > 0 ? "Updated: Claude Code now keeps \(days) days of history" : "Updated: Claude Code now keeps history forever")
+    }
+
+    @MainActor func paceTick() {
+        checkRetention()
+        let wasVisible = Pace.visible
+        Pace.visible = menuOpen || NSApp.windows.contains { $0.canBecomeMain && $0.isVisible && $0.occlusionState.contains(.visible) }
+        let due = Date().timeIntervalSince(lastRefreshAt) >= Pace.every(8, 60)
+        if due || (Pace.visible && !wasVisible) { refresh() }
+    }
 
     func refreshSoon(_ delay: Double = 0.16) {
         pending?.cancel()
@@ -196,6 +286,7 @@ final class AppModel: ObservableObject {
     }
 
     func refresh(force: Bool = false, then: (() -> Void)? = nil) {
+        lastRefreshAt = Date()
         let q = query, since = notesSince, firstLoad = !loaded
         work.async {
             if firstLoad && Index.shared.quickLoad() > 0 {
@@ -211,18 +302,24 @@ final class AppModel: ObservableObject {
             var res: [SessionItem] = [], info: JSON = [:]
             if !q.isEmpty { let (r, i) = Search.run(q); res = r.map(SessionItem.init); info = i }
             let restorable = Live.shared.restorableCount
-            let focus = Live.shared.focusPaths.map { FocusChip(path: $0.path, label: $0.label) }
+            let alone = Live.shared.leftAlone
+            let restorableIn = Live.shared.restorable().filter { !alone.contains($0.key) }.map { t in t.sid.flatMap { Index.shared[$0]?.cwd } ?? "" }
+            let focusIds = Live.shared.focusSessions
             let hidden = Live.shared.focusMinimized.count
             let notes = Live.shared.notes(since: since)
             DispatchQueue.main.async {
                 if q == self.query { self.results = res; self.searchInfo = info }
-                let first = !self.loaded
                 self.all = everything
-                if first && self.sidebar == .activity { self.loadActivity(force: true) }
                 self.restorable = restorable
-                self.focus = focus
+                self.restorableIn = restorableIn
+                self.focus = focusIds.compactMap { id in everything.first { $0.id == id }.map { FocusChip(id: id, label: $0.title, cwd: $0.cwd) } }
                 self.focusHidden = hidden
+                let wasReady = self.ready
                 self.loaded = true
+                self.firstPassDone = true
+                if firstLoad { self.loadProgress = nil }
+                self.noteReady(wasReady)
+                if self.activityWanted { self.loadActivity(force: true) }
                 if let sel = self.selection { self.messagesCache = self.loadMessages(sel) }
                 if let last = notes.last { self.notesSince = last.at }
                 for (i, n) in notes.enumerated() { DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 3.5) { self.showNote(n) } }
@@ -524,6 +621,7 @@ final class AppModel: ObservableObject {
     func doResume(_ id: String, window: String? = nil, answer: String? = nil, remember: String = "once") {
         let cwd = all.first { $0.id == id }?.cwd
         resuming = id; box = nil
+        show(window == nil && all.first(where: { $0.id == id })?.hasHome == true ? "Restoring in its old window…" : "Opening Terminal…", cwd: cwd)
         work.async {
             do {
                 let r = (answer != nil && window != nil)
@@ -564,6 +662,32 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// "Show window": bring a session's reopened window forward without restarting anything in it.
+    func showHome(_ id: String) {
+        guard pendingTerminalAction == nil else { return }
+        if sheet == nil, Permissions.terminal(ask: false) == .notAsked { withTerminal { self.showHome(id) }; return }
+        let cwd = all.first { $0.id == id }?.cwd
+        work.async {
+            do { try Live.shared.showHome(id); DispatchQueue.main.async { self.show("Here’s its old window. Restore picks the session back up in it", cwd: cwd) } }
+            catch { DispatchQueue.main.async { self.show(error.localizedDescription, cwd: cwd); self.refresh() } }
+        }
+    }
+
+    /// Does this project have any Terminal windows open (live or reopened), so Focus has something to show?
+    func hasOpenWindows(_ cwd: String) -> Bool { all.contains { $0.cwd == cwd && ($0.canFocus || $0.hasHome) } }
+    /// A project (or folder) counts as in focus when any of its sessions is.
+    func inFocus(_ cwd: String) -> Bool { focus.contains { $0.cwd == cwd || $0.cwd.hasPrefix(cwd + "/") } }
+    func toggleFocus(_ cwd: String) { windowsAction(inFocus(cwd) ? "unfocus" : "focus", cwd) }
+    func sessionInFocus(_ id: String) -> Bool { focus.contains { $0.id == id } }
+    func toggleSessionFocus(_ id: String) { focusAction(sessionInFocus(id) ? "unfocus" : "focus", [id], label: all.first { $0.id == id }?.title ?? "Session") }
+
+    /// macOS only lets Terminal take the front if the app in front hands it over, so Clutch Lab does that.
+    static func bringTerminalForward() {
+        guard let term = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Terminal").first else { return }
+        if #available(macOS 14.0, *) { NSApp.yieldActivation(to: term); term.activate() }
+        else { term.activate(options: [.activateIgnoringOtherApps]) }
+    }
+
     func focusWindow(_ id: String) {
         guard pendingTerminalAction == nil else { return }
         if sheet == nil, Permissions.terminal(ask: false) == .notAsked { withTerminal { self.focusWindow(id) }; return }
@@ -586,25 +710,50 @@ final class AppModel: ObservableObject {
         background({ try Live.shared.askPreview(id) }, done: "Asked Claude to start the local preview. The link appears here once it’s running", cwd: all.first { $0.id == id }?.cwd)
     }
 
+    /// Project page / sidebar: Focus means every open session in that project. Also Minimize and Show all.
     func windowsAction(_ action: String, _ path: String?) {
-        if sheet == nil, Permissions.terminal(ask: false) == .notAsked { withTerminal { self.windowsAction(action, path) }; return }
+        switch action {
+        case "focus", "unfocus":
+            guard let path else { return }
+            let name = all.first { $0.cwd == path }?.project ?? Names.folder(path)
+            if action == "unfocus" { focusAction("unfocus", focus.filter { $0.cwd == path || $0.cwd.hasPrefix(path + "/") }.map(\.id), label: name); return }
+            work.async {
+                let ids = Live.shared.openSessions(in: path)
+                DispatchQueue.main.async {
+                    if ids.isEmpty { self.show("None of \(name)’s sessions are open in a Terminal window right now"); return }
+                    self.focusAction("focus", ids, label: name)
+                }
+            }
+        default:
+            if sheet == nil, Permissions.terminal(ask: false) == .notAsked { withTerminal { self.windowsAction(action, path) }; return }
+            work.async {
+                do {
+                    let r = action == "minimize" ? try Live.shared.minimize(project: path ?? "") : try Live.shared.showAllWindows()
+                    DispatchQueue.main.async {
+                        self.refresh()
+                        if action == "minimize" { self.show(r.count > 0 ? "Minimized \(r.count) window\(r.count == 1 ? "" : "s")" : "Already minimized") }
+                        else { self.show(r.count > 0 ? "\(r.count) window\(r.count == 1 ? "" : "s") back" : "Nothing to bring back") }
+                    }
+                } catch { DispatchQueue.main.async { self.show(error.localizedDescription) } }
+            }
+        }
+    }
+
+    /// Focus: these sessions in front, every other Terminal window minimized. Focusing another adds it.
+    func focusAction(_ action: String, _ ids: [String], label: String) {
+        guard !ids.isEmpty else { return }
+        if sheet == nil, Permissions.terminal(ask: false) == .notAsked { withTerminal { self.focusAction(action, ids, label: label) }; return }
+        let short = label.count > 42 ? String(label.prefix(40)) + "…" : label
+        let had = focus.count
         work.async {
             do {
-                let r = try Live.shared.windowsAction(action, path: path)
+                if action == "focus" { _ = try Live.shared.focus(ids) } else { _ = try Live.shared.unfocus(ids) }
                 DispatchQueue.main.async {
-                    self.refresh {
-                        let n = self.focus.count
-                        switch action {
-                        case "focus":
-                            self.show(n > 1 ? "Added \(r.label) to focus" : r.hidden > 0 ? "Focused on \(r.label). Minimized \(r.hidden) other window\(r.hidden == 1 ? "" : "s")" : "\(r.label) is in front. Nothing else was open",
-                                      actions: n > 0 ? [ToastAction(label: "Show all") { self.windowsAction("showall", nil) }] : [])
-                        case "unfocus":
-                            self.show("Took \(r.label) out of focus" + (r.count > 0 ? " and minimized \(r.count == 1 ? "its window" : "its \(r.count) windows")" : ""),
-                                      actions: self.focusHidden > 0 ? [ToastAction(label: "Show all windows") { self.windowsAction("showall", nil) }] : [])
-                        case "minimize": self.show(r.count > 0 ? "Minimized \(r.count) window\(r.count == 1 ? "" : "s")" : "Already minimized")
-                        default: self.show(r.count > 0 ? "Brought back \(r.count) window\(r.count == 1 ? "" : "s")" : "Nothing to bring back")
-                        }
-                    }
+                    let showAll = [ToastAction(label: "Show all") { self.windowsAction("showall", nil) }]
+                    if action == "focus" { self.show(had > 0 ? "Added \(short) to focus" : "Focused on \(short)", actions: showAll) }
+                    else { self.show("\(short) out of focus", actions: showAll) }
+                    self.refresh()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.refresh() }   // after the rest finish minimizing
                 }
             } catch { DispatchQueue.main.async { self.show(error.localizedDescription) } }
         }
@@ -654,8 +803,13 @@ final class AppModel: ObservableObject {
 
     // MARK: activity
 
+    private var activityWanted = false
+    /// Adds up Your activity. Never from a half-loaded history: until sessions are found it shows "loading"
+    /// (activity stays nil) and adds up right after the first full refresh, so it never flashes zeros.
     func loadActivity(force: Bool = false) {
         if activity != nil && !force { return }
+        guard loaded, !all.isEmpty else { activityWanted = true; return }
+        activityWanted = false
         work.async { let a = Activity.summary(); DispatchQueue.main.async { self.activity = a } }
     }
 

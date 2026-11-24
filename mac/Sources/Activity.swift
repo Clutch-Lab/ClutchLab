@@ -97,7 +97,16 @@ struct ActivityView: View {
                         ForEach(model.daySessions) { s in SessionCard(s: s) }
                     }
                 } else {
-                    HStack { ProgressView(); Text("Adding up your history…").foregroundColor(T.muted) }.padding(.top, 30)
+                    VStack(spacing: 10) {
+                        Text("Adding up your history…").font(.system(size: 15, weight: .semibold))
+                        if let p = model.loadProgress {
+                            ProgressView(value: Double(p.done), total: Double(max(1, p.total))).tint(T.text).frame(width: 260)
+                            Text("\(p.done) of \(p.total) sessions").font(.mono(12)).foregroundColor(T.muted)
+                        } else {
+                            ProgressView().progressViewStyle(.linear).tint(T.text).frame(width: 260)
+                        }
+                    }
+                    .frame(maxWidth: .infinity).padding(.top, 60)
                 }
             }
             .padding(.horizontal, 26).padding(.bottom, 60)
@@ -321,8 +330,15 @@ struct PeriodChart: View {
 }
 
 struct RetentionNote: View {
+    @EnvironmentObject var model: AppModel
     let a: ActivityData
     @Binding var open: Bool
+    @State private var days = 365
+    /// A command people paste into Terminal themselves (Clutch Lab never changes this setting). It backs up the
+    /// file first, creates it if missing, and changes only cleanupPeriodDays.
+    var command: String {
+        "(mkdir -p ~/.claude && cd ~/.claude && touch settings.json && cp settings.json settings.backup.json && if [ -z \"$(tr -d '{} \\n\\t\\r' < settings.json)\" ]; then echo '{\"cleanupPeriodDays\": \(days)}' > settings.json; else plutil -replace cleanupPeriodDays -integer \(days) settings.json; fi && echo 'Done. Claude Code will keep \(days) days of history.')"
+    }
     var body: some View {
         let who = a.retentionBy == "organization" ? "your organization’s Claude Code setting" : a.retentionBy == "you" ? "your Claude Code setting" : "Claude Code’s default"
         VStack(spacing: 8) {
@@ -340,9 +356,20 @@ struct RetentionNote: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Your conversations never leave this Mac.").font(.system(size: 12.5, weight: .bold))
                     Text("Clutch Lab shows you the history Claude Code already saves here, and never changes how long that is.").font(.system(size: 12.5))
-                    Text(a.retentionBy == "organization" ? "Your organization sets this in Claude Code, so it can’t be changed here."
-                         : "Set by Claude Code, not Clutch Lab. To change it, add \"cleanupPeriodDays\": 90 (any number of days) to ~/.claude/settings.json. Claude Code’s default is 30.")
-                        .font(.system(size: 12)).foregroundColor(T.muted).textSelection(.enabled)
+                    if a.retentionBy == "organization" {
+                        Text("Your organization sets this in Claude Code, so it can’t be changed here.").font(.system(size: 12)).foregroundColor(T.muted)
+                    } else {
+                        Text("Want Claude Code to keep more? Pick how long, then paste the command into Terminal and press Return.")
+                            .font(.system(size: 12)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 8) {
+                            Segmented(options: [(90, "90 days"), (180, "6 months"), (365, "1 year")].map { ("\($0.0)", $0.1) }, value: "\(days)") { days = Int($0) ?? 365 }
+                            PrimaryButton(label: "Copy command", icon: "doc.on.doc") {
+                                model.copy(command, "Copied. Paste it in Terminal and press Return")
+                            }
+                        }
+                        Text("Clutch Lab updates this as soon as you run it. It saves a backup of your settings first. Claude Code’s default is 30 days, and sessions it already cleaned up can’t come back.")
+                            .font(.system(size: 11.5)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .padding(14).frame(maxWidth: 460, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 12).fill(T.panel))

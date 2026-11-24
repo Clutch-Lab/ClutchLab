@@ -37,9 +37,11 @@ enum Grain {
         let count: Int = n * n
         var px = [UInt8](repeating: 0, count: count * 4)
         for i in 0..<count {
-            let v: UInt8 = UInt8.random(in: 0...255)
+            // the bitmap is premultiplied: color can't exceed alpha, or exports render it as harsh static
+            let alpha: Int = 20
+            let v: UInt8 = UInt8(Int.random(in: 0...255) * alpha / 255)
             let j: Int = i * 4
-            px[j] = v; px[j + 1] = v; px[j + 2] = v; px[j + 3] = 20
+            px[j] = v; px[j + 1] = v; px[j + 2] = v; px[j + 3] = UInt8(alpha)
         }
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: n, pixelsHigh: n, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                    colorSpaceName: .deviceRGB, bytesPerRow: n * 4, bitsPerPixel: 32)!

@@ -50,7 +50,31 @@ extension String {
     }
 }
 
-func re(_ p: String, _ opts: NSRegularExpression.Options = []) -> NSRegularExpression { try! NSRegularExpression(pattern: p, options: opts) }
+/// Compiled patterns are kept, so hot loops (search, Terminal scans) don't rebuild the same one again and again.
+private var reCache: [String: NSRegularExpression] = [:]
+private let reLock = NSLock()
+func re(_ p: String, _ opts: NSRegularExpression.Options = []) -> NSRegularExpression {
+    let key = "\(opts.rawValue)|" + p
+    reLock.lock(); defer { reLock.unlock() }
+    if let r = reCache[key] { return r }
+    let r = try! NSRegularExpression(pattern: p, options: opts)
+    if reCache.count > 2000 { reCache.removeAll() }
+    reCache[key] = r
+    return r
+}
+
+/// How often background checks run. Quick while you're looking at Clutch Lab (a window or the menu bar panel
+/// is showing), slow otherwise, and twice as slow again in Low Power Mode. The app sets `visible`.
+enum Pace {
+    static var visible = true
+    static var lowPower: Bool { ProcessInfo.processInfo.isLowPowerModeEnabled }
+    static func every(_ shown: Double, _ hidden: Double) -> Double { (visible ? shown : hidden) * (lowPower ? 2 : 1) }
+    /// Wait until it's time for the next check. Re-checks each second, so opening the window speeds things up right away.
+    static func wait(_ shown: Double, _ hidden: Double) {
+        let start = Date().timeIntervalSince1970
+        while Date().timeIntervalSince1970 - start < every(shown, hidden) { Thread.sleep(forTimeInterval: 1) }
+    }
+}
 func nonEmpty(_ s: String?) -> String? { (s?.isEmpty ?? true) ? nil : s }
 
 // MARK: - State (favorites, names, settings…) shared with the Python version in ~/.clutch/state.json
@@ -494,7 +518,9 @@ final class Running {
             out[sid] = ["pid": pid, "tty": (tty.isEmpty || tty == "??") ? NSNull() : "/dev/" + tty,
                         "status": nonEmpty(d["status"] as? String) ?? "idle",
                         "where": d["entrypoint"] as? String == "claude-desktop" ? "desktop" : "terminal",
-                        "name": nonEmpty(d["name"] as? String) ?? NSNull()]   // the @name other sessions use to message it
+                        "name": nonEmpty(d["name"] as? String) ?? NSNull(),   // the @name other sessions use to message it
+                        // when it started running or last changed status (ms): "active" even before a new message lands
+                        "since": max((d["startedAt"] as? Double) ?? 0, (d["statusUpdatedAt"] as? Double) ?? 0) / 1000]
         }
         data = out; at = Date().timeIntervalSince1970
         return out

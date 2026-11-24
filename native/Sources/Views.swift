@@ -11,6 +11,10 @@ final class LiveState {
     var homes: [String: String] { get { lock.lock(); defer { lock.unlock() }; return _homes } set { lock.lock(); _homes = newValue; lock.unlock() } }
     var attention: [String: JSON] { get { lock.lock(); defer { lock.unlock() }; return _attention } set { lock.lock(); _attention = newValue; lock.unlock() } }
     var activity: [String: JSON] { get { lock.lock(); defer { lock.unlock() }; return _activity } set { lock.lock(); _activity = newValue; lock.unlock() } }
+    private var _windows: [[String]] = []                // each Terminal window's tabs (ttys), in order
+    var windows: [[String]] { get { lock.lock(); defer { lock.unlock() }; return _windows } set { lock.lock(); _windows = newValue; lock.unlock() } }
+    private var _minimized: Set<String> = []             // ttys whose window is minimized
+    var minimized: Set<String> { get { lock.lock(); defer { lock.unlock() }; return _minimized } set { lock.lock(); _minimized = newValue; lock.unlock() } }
 }
 
 // MARK: - Catch me up summaries (stored in ~/.clutch/summaries.json, shared with the Python version)
@@ -57,7 +61,7 @@ enum Previews {
     /// Local servers running right now: port -> cwd + command. Skips Claude Code's own internal ports.
     static func listening() -> [Int: [String: String]] {
         lock.lock(); defer { lock.unlock() }
-        if Date().timeIntervalSince1970 - listenAt < 4 { return listenData }
+        if Date().timeIntervalSince1970 - listenAt < Pace.every(15, 60) { return listenData }
         var byPid: [String: (cmd: String, ports: Set<Int>)] = [:]
         var pid: String?, cmd = ""
         let portRe = re(":(\\d+)$")
@@ -183,6 +187,7 @@ enum Views {
             "working": (run?["status"] as? String) == "busy",
             "runningIn": run?["where"] ?? NSNull(),
             "handle": run?["name"] ?? NSNull(),
+            "liveSince": run?["since"] ?? NSNull(),
             "canFocus": run != nil && !(run?["tty"] is NSNull) && (run?["where"] as? String) == "terminal",
             "hasHome": run == nil && live.homes[id] != nil,
             "attention": live.attention[id] ?? NSNull(),
@@ -198,6 +203,20 @@ enum Views {
             "activity": activity, "summary": summary, "summaryState": summaryState,
         ]
         for k in ["id", "cwd", "branch", "source", "started", "updated", "userTurns", "cost"] { v[k] = m[k] ?? NSNull() }
+        // "Tab 2 of 2": this session shares its Terminal window with another tab.
+        let tty: String? = run != nil ? ((run?["where"] as? String) == "terminal" ? run?["tty"] as? String : nil) : live.homes[id]
+        v["minimized"] = tty.map { live.minimized.contains($0) } ?? false
+        if let tty, let win = live.windows.first(where: { $0.contains(tty) }), win.count > 1, let i = win.firstIndex(of: tty) {
+            v["tab"] = i + 1; v["tabs"] = win.count
+            var byTty: [String: String] = [:]
+            for (sid, r) in Running.shared.sessions() { if let t = r["tty"] as? String { byTty[t] = sid } }
+            for (sid, t) in live.homes where byTty[t] == nil { byTty[t] = sid }
+            let mates = win.filter { $0 != tty }.compactMap { byTty[$0] }.compactMap { Index.shared[$0] }.map { other -> String in
+                let ost = (Store.shared.get(other.id) as? JSON) ?? [:]
+                return nonEmpty(ost["name"] as? String) ?? nonEmpty(other.meta["customTitle"] as? String) ?? nonEmpty(other.meta["aiTitle"] as? String) ?? "another session"
+            }
+            v["tabMates"] = mates
+        }
         return v
     }
 

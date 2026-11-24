@@ -5,13 +5,17 @@ set -e
 HERE="${0:A:h}"
 ROOT="${HERE:h}"
 cd "$HERE"
-APP="dist/Clutch Lab.app"
-VERSION="${VERSION:-1.0}"
+# Built in build/ and swapped into dist/ only at the end, so a copy that's running is never left without its files
+# (macOS then can't verify it, and blocks it from controlling Terminal until it's reopened).
+FINAL="dist/Clutch Lab.app"
+APP="build/stage/Clutch Lab.app"
+VERSION="${VERSION:-1.0.1}"
 MIN_OS="13.3"
 ENGINE=("$ROOT/native/Sources/Core.swift" "$ROOT/native/Sources/Views.swift" "$ROOT/native/Sources/Search.swift" "$ROOT/native/Sources/Live.swift")
 
 if [ "$RELEASE" = "1" ] && grep -q '"POLAR_ORG_ID"' Sources/License.swift; then echo "Set Polar.organizationID in Sources/License.swift before a release build"; exit 1; fi
-rm -rf build "$APP" "dist/CLUTCH LAB.app"; mkdir -p build "$APP/Contents/MacOS" "$APP/Contents/Resources"
+# (No cleanup of the old "CLUTCH LAB.app" name here: Mac file names ignore case, so it would delete the current app.)
+rm -rf build; mkdir -p build dist "$APP/Contents/MacOS" "$APP/Contents/Resources"
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 # --dev: this Mac's chip only (still optimized: unoptimized Swift is far too slow for big transcripts)
 ARCHS=(x86_64 arm64); OPT=-O
@@ -28,7 +32,9 @@ for arch in "${ARCHS[@]}"; do
     "${ENGINE[@]}" Sources/*.swift -o "build/clutch-$arch"
 done
 lipo -create build/clutch-*(N) -output "$APP/Contents/MacOS/Clutch Lab"
-cp "$ROOT/build_assets/icon.icns" "$APP/Contents/Resources/AppIcon.icns"
+# Dev builds and test installers (TEST_BUILD=1) get the black icon, so they're never mistaken for the real app.
+ICON="icon.icns"; if [ "$1" = "--dev" ] || [ -n "$TEST_BUILD" ]; then ICON="icon-test.icns"; fi
+cp "$ROOT/build_assets/$ICON" "$APP/Contents/Resources/AppIcon.icns"
 mkdir -p "$APP/Contents/Frameworks" && ditto "$HERE/vendor/Sparkle/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -42,7 +48,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>${BUILD:-$VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>$MIN_OS</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -74,10 +80,14 @@ if [ -n "$IDENTITY" ]; then sign_sparkle --options runtime --timestamp --sign "$
 elif [ -n "$DEV_ID" ]; then sign_sparkle --sign "$DEV_ID"; codesign --force --sign "$DEV_ID" "$APP"; echo "Signed with $DEV_ID (permissions will stick between builds)"
 else sign_sparkle --sign -; codesign --force --sign - "$APP"; echo "Signed with a temporary signature: macOS will ask for permissions again after each build"; fi
 lipo -archs "$APP/Contents/MacOS/Clutch Lab" | sed 's/^/Architectures: /'
-echo "Built mac/$APP"
-if [ "$1" = "--run" ] || [ "$1" = "--dev" ]; then
+RUN=""; if [ "$1" = "--run" ] || [ "$1" = "--dev" ]; then RUN=1; fi
+if [ -n "$RUN" ]; then
   pkill -f "CLUTCH LAB.app/Contents/MacOS" 2>/dev/null || true
   pkill -f "Clutch Lab.app/Contents/MacOS" 2>/dev/null || true
   sleep 1
+fi
+rm -rf "$FINAL"; mv "$APP" "$FINAL"; APP="$FINAL"
+echo "Built mac/$APP"
+if [ -n "$RUN" ]; then
   open "$APP"
 fi

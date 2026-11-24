@@ -36,12 +36,12 @@ struct MenuBarPanel: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.openWindow) private var openWindow
     @State private var q = ""
+    @State private var listHeight: CGFloat = 200
     @FocusState private var searching: Bool
 
     var body: some View {
         let needs = model.all.filter { $0.attention != nil }
-        let live = model.all.filter { $0.running && $0.attention == nil }.sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
-        let recent = model.all.filter { !$0.running && $0.attention == nil }.sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
+        let recent = model.all.filter { $0.attention == nil }.sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
         let found = matches
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -61,15 +61,16 @@ struct MenuBarPanel: View {
                         ForEach(found.prefix(8)) { row($0) }
                     } else {
                         if !needs.isEmpty { section("Needs you"); ForEach(needs) { row($0) } }
-                        section(live.isEmpty ? "Nothing live right now" : "Live now")
-                        ForEach(live.prefix(8)) { row($0) }
-                        section("Recent")
+                        section(recent.isEmpty ? "No sessions yet" : "Recent")
+                        if recent.isEmpty { Text("Start Claude Code in Terminal and your sessions show up here.").font(.system(size: 12.5)).foregroundColor(.secondary).padding(.horizontal, 14).padding(.bottom, 8) }
                         ForEach(recent.prefix(5)) { row($0) }
                     }
                 }
                 .padding(.vertical, 6)
+                .background(GeometryReader { g in Color.clear.preference(key: MenuListHeight.self, value: g.size.height) })
             }
-            .frame(maxHeight: 420)
+            .frame(height: min(max(listHeight, 44), 420))
+            .onPreferenceChange(MenuListHeight.self) { listHeight = $0 }
             Divider()
             HStack {
                 Button("Open Clutch Lab") { showMain() }.buttonStyle(.plain).font(.system(size: 13, weight: .semibold))
@@ -79,7 +80,8 @@ struct MenuBarPanel: View {
             .padding(.horizontal, 14).padding(.vertical, 10)
         }
         .frame(width: 340)
-        .onAppear { DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { searching = true } }
+        .onAppear { model.menuOpen = true; DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { searching = true } }
+        .onDisappear { model.menuOpen = false }
     }
 
     var matches: [SessionItem] {
@@ -115,6 +117,11 @@ struct MenuBarPanel: View {
     }
 }
 
+private struct MenuListHeight: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
 struct MenuRow: View {
     @EnvironmentObject var model: AppModel
     let s: SessionItem
@@ -138,13 +145,13 @@ struct MenuRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-        .help(s.canFocus ? "Go to its window" : s.running ? "Open in Claude Desktop" : "Continue in Terminal")
+        .help(s.canFocus ? "Go to its window" : s.running ? "Open in Claude Desktop" : s.hasHome ? "Restore in its old window" : "Open & continue in Terminal")
     }
     @ViewBuilder var status: some View {
         if s.attention != nil { label(T.attn, "Needs you") }
         else if s.working { HStack(spacing: 4) { WorkingDots(color: .gold); Text(s.workVerb).font(.system(size: 11, weight: .semibold)).foregroundColor(T.goldText) }.fixedSize() }
         else if s.running { label(T.live, "Live") }
-        else if hover { Text("Continue").font(.system(size: 11, weight: .semibold)).foregroundColor(.secondary) }
+        else if hover { Text(s.canFocus ? "Go to window" : s.hasHome ? "Restore" : "Open & continue").font(.system(size: 11, weight: .semibold)).foregroundColor(.secondary) }
     }
     func label(_ c: Color, _ t: String) -> some View {
         HStack(spacing: 4) { Circle().fill(c).frame(width: 6, height: 6); Text(t).font(.system(size: 11, weight: .semibold)).foregroundColor(c) }.fixedSize()

@@ -129,7 +129,7 @@ struct SettingsSheet: View {
                 } label: { Text("Make zsh’s “insecure directories” question go away for good").font(.system(size: 12.5)).foregroundColor(T.muted) }
             }
             SetSection(title: "Windows from your restart", text: "Terminal windows macOS reopened after a restart. Restore them, leave them alone, or close the ones you don’t need.") {
-                Quick(label: "Review windows") { model.sheet = .restore }
+                Quick(label: "Review windows") { model.openRestore(scope: nil) }
             }
             SetSection(title: "Recently closed", text: "When Clutch Lab closes a window for you, it keeps a copy of the window’s text here (last 30, only on this Mac).") {
                 if closed.isEmpty { Text("Nothing closed yet.").font(.system(size: 12.5)).foregroundColor(T.muted) }
@@ -167,6 +167,20 @@ struct SettingsSheet: View {
 
 // MARK: - Restore after a restart
 
+/// Counts what happened to each window in a Restore-all, for one honest summary at the end.
+final class RestoreTally {
+    let total: Int; private(set) var started = 0, questions = 0, failed = 0
+    init(total: Int) { self.total = total }
+    func add(_ o: Live.RestoreOutcome) { switch o { case .started: started += 1; case .question: questions += 1; case .failed: failed += 1 } }
+    var done: Bool { started + questions + failed >= total }
+    var summary: String {
+        var parts = ["Restored \(started) of \(total)"]
+        if questions > 0 { parts.append("\(questions) waiting on a startup question (see Needs attention)") }
+        if failed > 0 { parts.append("\(failed) couldn’t be restored (closed or already busy)") }
+        return parts.joined(separator: ". ")
+    }
+}
+
 struct RestoreSheet: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -175,17 +189,50 @@ struct RestoreSheet: View {
     @State private var sent: [String: String] = [:]       // tty -> what happened
     @State private var confirmClose: String?
     @State private var live = 0
+    @State private var showAll = false
+    @State private var restoreError: String?
+    @State private var working: Set<String> = []          // ttys being restored right now
+    @State private var refreshing = true                   // still double-checking the windows
+    @State private var gone: Set<String> = []             // ttys of windows closed since this opened (e.g. in Terminal)
+    @State private var notes: [String: String] = [:]      // tty -> a problem to show on that row (not a toast behind the sheet)
+    private let ticker = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+    /// Opened from inside a project: just that project's windows, with a switch to see every one.
+    var scope: String? { showAll ? nil : model.restoreScope }
+    var scopeName: String {
+        guard let p = model.restoreScope else { return "" }
+        return model.all.first { $0.cwd == p }?.project ?? Names.folder(p)
+    }
+    func inScope(_ r: Live.PlanRow) -> Bool { inScope(r, scope) }
+    func inScope(_ r: Live.PlanRow, _ scope: String?) -> Bool {
+        guard let p = scope else { return true }
+        guard let cwd = r.sid.flatMap({ id in model.all.first { $0.id == id }?.cwd }) else { return false }
+        let exact = model.all.contains { $0.cwd == p }
+        return exact ? cwd == p : (cwd == p || cwd.hasPrefix(p + "/"))
+    }
+    var shownPlan: [Live.PlanRow]? { plan.map { $0.filter { inScope($0) } } }
     var body: some View {
         Modal(title: "Restore after your computer restarted",
               intro: "When your Mac restarted, it reopened these Terminal windows with their old text, but Claude isn’t running in them. Restoring picks each session back up in that same window, in the right folder, with the full conversation. Not sure? Use Show window to peek first, or restore one at a time.", width: 640) {
-            if let plan {
-                if plan.isEmpty { Text("No old Claude windows found. Everything is either live or closed.").foregroundColor(T.muted).padding(.vertical, 12) }
+            if model.restoreScope != nil, let all = plan {
+                HStack(spacing: 8) {
+                    Segmented(options: [("project", "\(scopeName) (\(all.filter { inScope($0, model.restoreScope) }.count))"), ("all", "All windows (\(all.count))")],
+                              value: showAll ? "all" : "project") { showAll = $0 == "all" }
+                    Spacer()
+                }
+                .padding(.bottom, 4)
+            }
+            if refreshing && plan != nil {
+                HStack(spacing: 6) { ProgressView().controlSize(.small).scaleEffect(0.7); Text("Double-checking your windows…").font(.system(size: 12)).foregroundColor(T.muted) }
+            }
+            if let plan = shownPlan {
+                if plan.isEmpty { Text(scope != nil ? "None of \(scopeName)’s windows are waiting. Switch to All windows to see the rest." : "No old Claude windows found. Everything is either live or closed.").foregroundColor(T.muted).padding(.vertical, 12) }
                 ForEach(Array(plan.enumerated()), id: \.element.id) { i, r in
                     if r.leftAlone && !plan.prefix(i).contains(where: \.leftAlone) {
                         Text("LEFT ALONE · NOT COUNTED IN THE BANNER").font(.system(size: 11, weight: .bold)).kerning(1.2).foregroundColor(T.muted).padding(.top, 6)
                     }
                     row(r)
                 }
+                if let e = restoreError { Text(e).font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.attn).fixedSize(horizontal: false, vertical: true) }
                 Text("Remembered startup answers: \(((model.settings["answerRules"] as? [JSON]) ?? []).count)").font(.system(size: 12)).foregroundColor(T.muted)
             } else {
                 HStack { ProgressView(); Text("Looking at your Terminal windows…").foregroundColor(T.muted) }.padding(.vertical, 20)
@@ -197,23 +244,44 @@ struct RestoreSheet: View {
             PrimaryButton(label: goLabel, disabled: chosen.isEmpty || duplicate) { restoreAll() }.keyboardShortcut(.defaultAction)
         }
         .onAppear(perform: load)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in recheck() }
+        .onReceive(ticker) { _ in recheck() }
     }
 
-    var chosen: [(tty: String, sid: String)] { (plan ?? []).filter { sent[$0.tty] == nil }.compactMap { r in (picks[r.tty]).flatMap(nonEmpty).map { (r.tty, $0) } } }
+    var chosen: [(tty: String, sid: String)] { (shownPlan ?? []).filter { !gone.contains($0.tty) }.filter { sent[$0.tty] == nil }.compactMap { r in (picks[r.tty]).flatMap(nonEmpty).map { (r.tty, $0) } } }
     var duplicate: Bool { Set(chosen.map(\.sid)).count != chosen.count }
     var goLabel: String { duplicate ? "Same session picked twice" : chosen.isEmpty ? "Nothing to restore" : "Restore \(chosen.count) window\(chosen.count == 1 ? "" : "s")" }
 
+    /// Opens instantly with what the background check already knows, then refreshes quietly behind it
+    /// (re-reading 30 windows took 10-20 seconds before anything showed).
     func load() {
         DispatchQueue.global(qos: .userInitiated).async {
-            let p = Live.shared.restorePlan(), l = Running.shared.sessions().count
-            DispatchQueue.main.async {
-                plan = p; live = l
-                for r in p { picks[r.tty] = r.leftAlone ? "" : (r.sid ?? "") }
-            }
+            let quick = Live.shared.restorePlan(fresh: false), l = Running.shared.sessions().count
+            DispatchQueue.main.async { apply(quick); live = l }
+            let fresh = Live.shared.restorePlan(fresh: true)
+            DispatchQueue.main.async { apply(fresh); refreshing = false }
         }
+    }
+    /// New rows get their suggested pick; rows you've already changed keep your choice.
+    func apply(_ p: [Live.PlanRow]) {
+        for r in p where picks[r.tty] == nil { picks[r.tty] = r.leftAlone ? "" : (r.sid ?? "") }
+        plan = p
     }
 
     @ViewBuilder func row(_ r: Live.PlanRow) -> some View {
+        if gone.contains(r.tty) && sent[r.tty] == nil {
+            HStack(spacing: 10) {
+                Image(systemName: "checkmark.circle").foregroundColor(T.muted)
+                Text("🪟 \(r.window.isEmpty ? "Terminal window" : r.window)").font(.system(size: 12.5, weight: .semibold)).lineLimit(1).foregroundColor(T.muted)
+                Text("Closed").font(.system(size: 12)).foregroundColor(T.muted)
+                Spacer()
+            }
+            .padding(12).background(RoundedRectangle(cornerRadius: 14).fill(T.panel2.opacity(0.5)))
+            .help("This window was closed, so there’s nothing to restore in it. Its session is still in your list.")
+        } else { liveRow(r) }
+    }
+
+    @ViewBuilder func liveRow(_ r: Live.PlanRow) -> some View {
         let pick = picks[r.tty] ?? ""
         let done = sent[r.tty]
         VStack(alignment: .leading, spacing: 8) {
@@ -237,7 +305,23 @@ struct RestoreSheet: View {
                 }
             }
             .labelsHidden().disabled(done != nil)
-            if let done { Text(done).font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.live) }
+            if let n = notes[r.tty] { Text(n).font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.attn).fixedSize(horizontal: false, vertical: true) }
+            if let done {
+                Text(done).font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.live)
+                // Where to find it now: its window, or its place in Clutch Lab.
+                if let sid = picks[r.tty].flatMap(nonEmpty) {
+                    HStack(spacing: 6) {
+                        Quick(label: "Go to window", icon: "arrow.up.right", style: .go) { act(r) { try Live.shared.bringForward(tty: r.tty) } }
+                        Quick(label: "Show in Clutch Lab", icon: "sidebar.left") {
+                            let cwd = model.all.first { $0.id == sid }?.cwd ?? Index.shared[sid]?.cwd ?? ""
+                            dismiss()
+                            model.query = ""
+                            if !cwd.isEmpty { model.sidebar = .project(cwd) }
+                            model.selection = sid
+                        }
+                    }
+                }
+            }
             else {
                 Text(pick.isEmpty ? "Won’t be restored. You can still close it, or pick a session above" : "Will restore when you click Restore below")
                     .font(.system(size: 12)).foregroundColor(pick.isEmpty ? T.muted : T.live)
@@ -262,8 +346,8 @@ struct RestoreSheet: View {
                     .padding(10).background(RoundedRectangle(cornerRadius: 10).fill(T.attn.opacity(0.06)))
                 } else {
                     HStack(spacing: 6) {
-                        Quick(label: "Show window", icon: "arrow.up.right") { model.background({ try Live.shared.showTab(r.tty) }) }
-                        Quick(label: "Restore this one", icon: "play.fill") { restoreOne(r) }
+                        Quick(label: "Show window", icon: "arrow.up.right") { act(r) { try Live.shared.showTab(r.tty) } }
+                        Quick(label: working.contains(r.tty) ? "Restoring…" : "Restore this one", icon: "play.fill") { restoreOne(r) }
                         Quick(label: "Close window", icon: "xmark", help: "Close this Terminal window. Clutch Lab keeps a copy of its text.") { confirmClose = r.tty }
                     }
                 }
@@ -278,30 +362,92 @@ struct RestoreSheet: View {
     func title(_ id: String) -> String { model.all.first { $0.id == id }?.title ?? "Unknown session" }
 
     func restoreOne(_ r: Live.PlanRow) {
-        guard let sid = picks[r.tty].flatMap(nonEmpty) else { model.show("Pick which session this window should bring back first"); return }
+        guard let sid = picks[r.tty].flatMap(nonEmpty) else { notes[r.tty] = "Pick which session this window should bring back first"; return }
+        guard !working.contains(r.tty) else { return }
+        notes[r.tty] = nil; working.insert(r.tty)
         DispatchQueue.global().async {
-            do { _ = try Live.shared.restore([(r.tty, sid)]); DispatchQueue.main.async { sent[r.tty] = "✓ Restoring “\(title(sid))” in this window" } }
-            catch { DispatchQueue.main.async { model.show(error.localizedDescription) } }
+            do {
+                _ = try Live.shared.restore([(r.tty, sid)]) { tty, outcome in
+                    DispatchQueue.main.async { report(tty, sid, outcome) }
+                }
+            } catch { DispatchQueue.main.async { working.remove(r.tty); problem(r, error) } }
+        }
+    }
+    /// What really happened to a window, shown on its row.
+    func report(_ tty: String, _ sid: String, _ outcome: Live.RestoreOutcome) {
+        working.remove(tty)
+        switch outcome {
+        case .started: sent[tty] = "✓ “\(title(sid))” is back in this window"; notes[tty] = nil; model.forgetHome(sid)
+        case .question: notes[tty] = "This window is waiting for an answer. Use Show window to answer it there, and Clutch Lab will pick the session up."
+        case .failed(let m): notes[tty] = m
+        }
+        model.updateRestorable(); model.refresh()
+    }
+    /// Run a window action; problems show on the row itself, and a window that's gone is marked Closed.
+    func act(_ r: Live.PlanRow, _ job: @escaping () throws -> Void) {
+        notes[r.tty] = nil
+        DispatchQueue.global().async {
+            do { try job() } catch { DispatchQueue.main.async { problem(r, error) } }
+        }
+    }
+    func problem(_ r: Live.PlanRow, _ error: Error) {
+        confirmClose = nil
+        DispatchQueue.global().async {
+            let open = Set(((try? Terminal.windows()) ?? []).flatMap { $0.ttys })
+            DispatchQueue.main.async {
+                if !open.isEmpty && !open.contains(r.tty) { gone.insert(r.tty) } else { notes[r.tty] = error.localizedDescription }
+            }
+        }
+    }
+    /// Windows closed outside Clutch Lab (in Terminal itself) turn into a quiet "Closed" row.
+    func recheck() {
+        guard let plan, !plan.isEmpty else { return }
+        DispatchQueue.global().async {
+            guard Terminal.isRunning, let wins = try? Terminal.windows() else { return }
+            let open = Set(wins.flatMap { $0.ttys })
+            let running = Running.shared.sessions()
+            DispatchQueue.main.async {
+                let nowGone = Set(plan.map(\.tty)).subtracting(open)
+                // Closed in Terminal: forget it everywhere right away (cards, banner), not after the next full check.
+                for r in plan where nowGone.contains(r.tty) && !gone.contains(r.tty) {
+                    Live.shared.forgetTab(r.tty); model.forgetHome(r.sid ?? picks[r.tty].flatMap(nonEmpty))
+                }
+                if nowGone != gone { model.updateRestorable() }
+                gone = nowGone
+                // A session that's running again (e.g. after you answered a question in Terminal) is restored.
+                for r in plan where sent[r.tty] == nil {
+                    if let sid = picks[r.tty].flatMap(nonEmpty), running[sid] != nil {
+                        sent[r.tty] = "✓ “\(title(sid))” is back"; notes[r.tty] = nil; working.remove(r.tty)
+                    }
+                }
+            }
         }
     }
     func close(_ r: Live.PlanRow) {
         DispatchQueue.global().async {
-            do { try Live.shared.closeWindow(r.tty); DispatchQueue.main.async { sent[r.tty] = "✓ Closed. A copy of its text is in Settings → Recently closed"; confirmClose = nil; model.refresh() } }
-            catch { DispatchQueue.main.async { model.show(error.localizedDescription); confirmClose = nil } }
+            do { try Live.shared.closeWindow(r.tty); DispatchQueue.main.async { sent[r.tty] = "✓ Closed. A copy of its text is in Settings → Recently closed"; confirmClose = nil; model.forgetHome(r.sid ?? picks[r.tty].flatMap(nonEmpty)); model.updateRestorable(); model.refresh() } }
+            catch { DispatchQueue.main.async { problem(r, error) } }
         }
     }
+    /// Restores in the background after the window closes, then one summary of what really happened.
     func restoreAll() {
         let c = chosen
+        let m = model
+        let tally = RestoreTally(total: c.count)
         DispatchQueue.global().async {
             do {
-                let r = try Live.shared.restore(c)
+                let r = try Live.shared.restore(c) { _, outcome in
+                    DispatchQueue.main.async {
+                        tally.add(outcome)
+                        m.refresh()
+                        if tally.done { m.show(tally.summary) }
+                    }
+                }
                 DispatchQueue.main.async {
                     dismiss()
-                    model.show("Restoring \(r.count) session\(r.count == 1 ? "" : "s"), each in its own old window" + (r.skipped.isEmpty ? "" : ". Skipped \(r.skipped.count): \(r.skipped[0])"))
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { model.refresh() }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 14) { model.refresh() }
+                    m.show("Restoring \(r.count) window\(r.count == 1 ? "" : "s")…")
                 }
-            } catch { DispatchQueue.main.async { model.show(error.localizedDescription) } }
+            } catch { DispatchQueue.main.async { recheck(); restoreError = error.localizedDescription } }
         }
     }
     /// Windows set to "Don't restore" stop counting in the banner (still listed here, faded).
@@ -311,7 +457,7 @@ struct RestoreSheet: View {
             Live.shared.setLeftAlone(ttys, undo: false)
             model.show("Left \(ttys.count == 1 ? "that window" : "\(ttys.count) windows") alone. Find \(ttys.count == 1 ? "it" : "them") again under Settings → Windows from your restart")
         }
-        dismiss(); model.refresh()
+        dismiss(); model.updateRestorable(); model.refresh()
     }
 }
 
@@ -456,7 +602,7 @@ struct HelpSheet: View {
         Modal(title: "Getting around", intro: "Keyboard shortcuts and what the badges on cards mean.", width: 520) {
             SetSection(title: "Shortcuts") {
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
-                    ForEach([("⌘K", "Search everything"), ("↑ ↓", "Move through sessions"), ("↵", "Continue, or jump to its window if it’s open"),
+                    ForEach([("⌘K", "Search everything"), ("↑ ↓", "Move through sessions"), ("↵", "Open & continue, or jump to its window if it’s open"),
                              ("F", "Favorite"), ("R", "Rename"), ("Esc", "Clear search, or close the open session"), ("⌘R", "Refresh"), ("⌘,", "Settings"), ("?", "This help")], id: \.0) { k, v in
                         GridRow {
                             Text(k).font(.mono(12, .semibold)).padding(.horizontal, 7).padding(.vertical, 3)

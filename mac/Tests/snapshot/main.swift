@@ -16,8 +16,42 @@ Task { @MainActor in
     if args.contains("--dark") { model.appearance = "dark" }
     if let v = opt("view") { model.sidebar = SidebarItem.from(v) }
     if args.count > 2, !args[2].hasPrefix("--") { model.query = args[2] }
-    try? await Task.sleep(nanoseconds: 9_000_000_000)
+    try? await Task.sleep(nanoseconds: UInt64((Double(opt("wait") ?? "9") ?? 9) * 1_000_000_000))
+    switch opt("fake") {   // pretend states of the "Getting ready" bar
+    case "getting": model.firstPassDone = false; model.loadProgress = (340, 1200); model.terminalChecked = false; model.terminalWindows = 37
+    case "problem": model.terminalProblem = "Terminal didn't respond. macOS may be showing a pop-up asking to let Clutch Lab control Terminal. Look for it (it can hide behind windows), click OK, then try again."
+    case "restore":   // pretend 5 windows came back after a restart: 2 in the first project, 3 elsewhere
+        let free = model.all.filter { !$0.running && $0.cwdExists }
+        let first = free.first?.cwd ?? ""
+        let mine = free.filter { $0.cwd == first }.prefix(2), other = free.filter { $0.cwd != first }.prefix(3)
+        let tabs = (Array(mine) + Array(other)).enumerated().map { i, s in
+            HomeTab(tty: "/dev/ttys09\(i)", ctitle: "", window: s.title, tab: 1, tabs: 1, restoredAt: "Nov 23 at 9:02 AM", folder: Names.folder(s.cwd), claude: true, sid: s.id, how: "sure") }
+        LiveState.shared.homes = Dictionary(uniqueKeysWithValues: tabs.map { ($0.sid!, $0.tty) })
+        Live.shared.testTabs(tabs)
+        LiveState.shared.windows = [["/dev/ttys090", "/dev/ttys091"]]   // the first two share one window
+        if opt("view") == "first" { model.sidebar = .project(first) }
+        model.refresh(); try? await Task.sleep(nanoseconds: 2_500_000_000)
+        if opt("sheet") == "restore" { model.restoreScope = opt("view") == "first" ? first : nil }
+    case "homes":   // pretend two sessions' old windows came back after a restart
+        let running = Running.shared.sessions()
+        let ids = model.all.filter { !$0.running && !$0.favorite && $0.cwdExists && running[$0.id] == nil }.prefix(2).map(\.id)
+        LiveState.shared.homes = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, "/dev/ttys09\($0.offset)") })
+        model.refresh(); try? await Task.sleep(nanoseconds: 2_500_000_000)
+        if let first = ids.first { model.selection = first }
+    default: break
+    }
+    if args.contains("--focus") {   // pretend the first session with a window is in focus (screen only, nothing saved)
+        if let s = model.all.first(where: { $0.canFocus || $0.hasHome }) { model.focus = [AppModel.FocusChip(id: s.id, label: s.title, cwd: s.cwd)] }
+    }
     if args.contains("--select") { model.selection = model.visible.first?.id }
+    if opt("sheet") == "card", let a = model.activity {
+        // the exported image itself, exactly as Copy/Save/Share make it
+        var o = CardOptions(); o.tf = opt("tf") ?? "7d"; o.theme = opt("theme") ?? "midnight"; o.name = "Builder"
+        let p = makePeriod(a, tf: o.tf, cwdOf: { id in model.all.first { $0.id == id }?.cwd })
+        let r = ImageRenderer(content: ShareCardView(p: p, o: o, streakDays: a.streak)); r.scale = 1
+        try! NSBitmapImageRep(cgImage: r.cgImage!).representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out))
+        exit(0)
+    }
     let size: NSSize
     let root: AnyView
     switch opt("sheet") {

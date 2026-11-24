@@ -9,6 +9,16 @@ HERE="${0:A:h}"; cd "$HERE"
 PROFILE="${NOTARY_PROFILE:-clutchlab-notary}"
 security find-identity -v -p codesigning | grep -q "Developer ID Application" || { echo "No Developer ID Application certificate in the keychain"; exit 1; }
 
+# The live website repo gets the DMG and the update feed. Releases are built from the release worktree
+# (no site/ there), so fall back to the main checkout's site/. Override with SITE=/path/to/site.
+SITE="${SITE:-${HERE:h}/site}"
+if [ ! -f "$SITE/appcast.xml" ]; then
+  MAIN=$(git -C "$HERE" worktree list --porcelain | awk '/^worktree /{print substr($0, 10); exit}')
+  SITE="$MAIN/site"
+fi
+[ -f "$SITE/appcast.xml" ] || { echo "Can't find the website repo (site/appcast.xml). Set SITE=/path/to/site"; exit 1; }
+echo "Update feed goes to: $SITE"
+
 RELEASE=1 ./build.sh
 APP="dist/Clutch Lab.app"
 VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Contents/Info.plist")
@@ -36,9 +46,9 @@ xcrun stapler staple "$DMG"
 spctl -a -t open --context context:primary-signature -v "$DMG"
 
 # publish the update feed: Sparkle in installed copies reads site/appcast.xml and downloads from site/updates/
-SITE="${HERE:h}/site"; mkdir -p "$SITE/updates"
+mkdir -p "$SITE/updates"
 cp "$DMG" "$SITE/updates/"
 "$HERE/vendor/Sparkle/bin/generate_appcast" --account clutchlab \
   --download-url-prefix "https://clutchlab.io/updates/" -o "$SITE/appcast.xml" "$SITE/updates"
 echo "Ready: mac/$DMG"
-echo "Update feed written to site/appcast.xml. Push the site to publish the update."
+echo "Update feed written to $SITE/appcast.xml. Push the site to publish the update."

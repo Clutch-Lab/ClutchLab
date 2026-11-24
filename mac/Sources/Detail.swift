@@ -13,7 +13,6 @@ struct DetailView: View {
                         DetailHeader(s: s)
                         if let a = s.attention { AttentionPanel(s: s, a: a) }
                         if s.running { LiveCard(s: s) }
-                        if !s.canFocus && !s.running { ResumeRow(s: s) }
                         if let b = model.box { BoxView(s: s, box: b) }
                         LocalPreview(s: s)
                         Artifacts(s: s)
@@ -26,10 +25,14 @@ struct DetailView: View {
                         TechDetails(s: s)
                     }
                     .padding(.horizontal, 24).padding(.top, 28).padding(.bottom, 40)
+                    .background(OverlayScrollers())
                 }
                 .id(s.id)
             } else {
-                ScrollView { Board().padding(24) }
+                ScrollView {
+                    Board().padding(24)
+                        .background(OverlayScrollers())
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -41,13 +44,25 @@ struct DetailView: View {
 struct Board: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
-        let rows = model.all.filter { $0.running || $0.attention != nil }.sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
+        // Needs you first, then newest to oldest by the time shown on each row.
+        let rows = model.all.filter { $0.running || $0.attention != nil }.sorted {
+            let a = $0.attention != nil, b = $1.attention != nil
+            return a != b ? a : BoardRow.lastActive($0) > BoardRow.lastActive($1)
+        }
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("OPEN SESSIONS").font(.mono(15, .bold)).kerning(3).foregroundColor(.gold)
-                Spacer()
-                TimelineView(.everyMinute) { ctx in
-                    Text(ctx.date.formatted(date: .omitted, time: .shortened)).font(.mono(15, .semibold)).foregroundColor(Color(hex: "#d8d8d8"))
+                Text("OPEN SESSIONS").font(.mono(15, .bold)).kerning(3).foregroundColor(.gold).lineLimit(1).fixedSize()
+                Spacer(minLength: 8)
+                if model.focusHidden > 0 {
+                    // Focus minimized something: the way back takes the clock's spot.
+                    Button { model.windowsAction("showall", nil) } label: {
+                        Text("Show all windows").font(.system(size: 12, weight: .semibold)).foregroundColor(Color(hex: "#111")).lineLimit(1).fixedSize()
+                            .padding(.horizontal, 10).padding(.vertical, 5).background(Capsule().fill(Color.gold))
+                    }.buttonStyle(.plain).help("Bring back the \(model.focusHidden) window\(model.focusHidden == 1 ? "" : "s") Focus minimized")
+                } else {
+                    TimelineView(.everyMinute) { ctx in
+                        Text(ctx.date.formatted(date: .omitted, time: .shortened)).font(.mono(15, .semibold)).foregroundColor(Color(hex: "#d8d8d8"))
+                    }
                 }
             }
             .padding(.horizontal, 20).padding(.vertical, 18)
@@ -64,28 +79,74 @@ struct Board: View {
     }
 }
 
+/// Text on the board that works like a link: underlines on hover.
+struct BoardLink: View {
+    let text: String, font: Font, color: Color
+    var kerning: CGFloat = 0
+    let help: String
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) {
+            Text(text).font(font).kerning(kerning).foregroundColor(hover ? .gold : color).underline(hover).lineLimit(1)
+        }
+        .buttonStyle(.plain).onHover { hover = $0 }.help(help)
+    }
+}
+
 struct BoardRow: View {
     @EnvironmentObject var model: AppModel
     let s: SessionItem
     @State private var hover = false
+
+    /// Days since anything happened: the last message, or Claude starting up in its window (so a session you just
+    /// restored reads READY, not IDLE 3D).
+    static func idleDays(_ s: SessionItem) -> Int {
+        guard let u = [s.updated, s.liveSince].compactMap({ $0 }).max() else { return 0 }
+        return Int(Date().timeIntervalSince(u) / 86400)
+    }
+    static func lastActive(_ s: SessionItem) -> Date { [s.updated, s.liveSince].compactMap { $0 }.max() ?? .distantPast }
+    var status: (String, Color) {
+        let grey = Color(hex: "#8e8e93")!
+        if s.attention != nil { return ("NEEDS YOU", Color(hex: "#ff6b57")!) }
+        if s.working { return (s.workVerb.uppercased(), .gold) }
+        // Otherwise just when it was last active ("3d ago"): more useful than READY on every row.
+        return (relative(BoardRow.lastActive(s)).uppercased(), s.minimized ? grey : Color(hex: "#d8d8d8")!)
+    }
+
     var body: some View {
-        let st = s.attention != nil ? "NEEDS YOU" : s.working ? s.workVerb.uppercased() : "READY"
-        let color: Color = s.attention != nil ? Color(hex: "#ff6b57")! : s.working ? .gold : Color(hex: "#3ddc84")!
+        let (st, color) = status
+        let focused = model.sessionInFocus(s.id)
+        let dim = s.minimized && s.attention == nil && !s.working
         HStack(spacing: 12) {
             ProjectIcon(cwd: s.cwd, name: s.project, size: 24)
             VStack(alignment: .leading, spacing: 3) {
-                Text(s.title.uppercased()).font(.mono(14, .bold)).kerning(0.6).foregroundColor(Color(hex: "#f2f2f2")).lineLimit(1)
-                Text("\(s.project) · \(relative(s.updated))" + (s.handle.map { " · \($0)" } ?? "")).font(.system(size: 11.5)).foregroundColor(Color(hex: "#8e8e93")).lineLimit(1)
+                // Session title: open its project with this session's details on the right.
+                BoardLink(text: s.title.uppercased(), font: .mono(14, .bold), color: Color(hex: "#f2f2f2")!, kerning: 0.6,
+                          help: "Open \(s.project) with this session’s details") {
+                    model.query = ""; model.sidebar = .project(s.cwd); model.selection = s.id
+                }
+                // Project: open its page.
+                BoardLink(text: s.project, font: .system(size: 11.5), color: Color(hex: "#8e8e93")!, help: "Open \(s.project)") {
+                    model.query = ""; model.sidebar = .project(s.cwd); model.selection = nil
+                }
             }
             Spacer(minLength: 8)
-            Text(st).font(.mono(12, .bold)).kerning(1).foregroundColor(color).lineLimit(1)
+            if hover && (s.canFocus || focused) {
+                FocusPill(on: focused, compact: true, help: focused ? "In focus. Click to minimize its window" : "Bring it to the front and minimize every other window") { model.toggleSessionFocus(s.id) }
+            } else {
+                Text(st).font(.mono(12, .bold)).kerning(1).foregroundColor(color).lineLimit(1)
+            }
         }
+        .opacity(dim ? 0.55 : 1)
         .padding(.horizontal, 20).padding(.vertical, 11)
         .background(hover ? Color.white.opacity(0.04) : .clear)
+        .overlay(alignment: .leading) { if focused { Rectangle().fill(Color.gold).frame(width: 3) } }   // in focus: a quiet gold edge
         .overlay(Rectangle().fill(Color.white.opacity(0.05)).frame(height: 1), alignment: .top)
         .contentShape(Rectangle())
-        .onTapGesture { model.selection = s.id }
+        .onTapGesture { if s.canFocus || s.attention?.tty != nil { model.focusWindow(s.id) } else { model.selection = s.id } }
         .onHover { hover = $0 }
+        .help(s.canFocus ? "Go to its window" : "Show details")
     }
 }
 
@@ -122,9 +183,11 @@ struct DetailHeader: View {
                 if s.title != s.autoTitle && !s.autoTitle.isEmpty { Text("Originally “\(s.autoTitle)”").font(.system(size: 12.5)).foregroundColor(T.muted).lineLimit(2) }
             }
             Spacer(minLength: 0)
-            Button { model.toggleFavorite(s.id) } label: {
-                Image(systemName: "star.fill").font(.system(size: 22)).foregroundColor(s.favorite ? .gold : T.lineStrong).padding(6)
-            }.buttonStyle(.plain).help(s.favorite ? "Remove from favorites (F)" : "Add to favorites (F)")
+            Button { model.selection = nil } label: {
+                Image(systemName: "xmark").font(.system(size: 12, weight: .bold)).foregroundColor(T.muted)
+                    .frame(width: 28, height: 28).background(Circle().fill(T.panel2))
+            }
+            .buttonStyle(.plain).help("Close (Esc)")
         }
         .onAppear { draft = s.title }
         .onChange(of: s.title) { if !editing { draft = $0 } }
@@ -157,7 +220,6 @@ struct AttentionPanel: View {
             if a.kind == "shell" {
                 AnswerButtons(options: a.options, risky: a.risky) { ans, rem in model.answerAttention(s, answer: ans, remember: rem) }
             }
-            Quick(label: "Go to the window", icon: "arrow.up.right") { model.focusWindow(s.id) }
         }
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 16).fill(T.attn.opacity(0.08)))
@@ -207,35 +269,11 @@ struct LiveCard: View {
                     Text(s.working ? "\(s.activityElapsed ?? "Working") \(whereText)" : "Live \(whereText)").font(.system(size: 12.5)).foregroundColor(T.muted)
                 }
             }
-            if s.canFocus || s.handle != nil {
-                HStack(spacing: 10) {
-                    if s.canFocus { Quick(label: "Go to window", icon: "arrow.up.right", style: .go) { model.focusWindow(s.id) } }
-                    if let h = s.handle {
-                        Button { model.copy(h, "Copied \(h). Type it in another Claude session to message this one") } label: {
-                            HStack(spacing: 5) { Text(h).font(.mono(12, .semibold)).lineLimit(1); Image(systemName: "doc.on.doc").font(.system(size: 10)) }
-                                .foregroundColor(T.ai).fixedSize()
-                        }.buttonStyle(.plain).help("This session’s @ name. Type it in another Claude session to send it a message. Click to copy")
-                    }
-                }
-            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 14).fill(s.working ? Color.gold.opacity(0.10) : T.live.opacity(0.07)))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(s.working ? Color.gold.opacity(0.35) : T.live.opacity(0.25), lineWidth: 1))
-    }
-}
-
-struct ResumeRow: View {
-    @EnvironmentObject var model: AppModel
-    let s: SessionItem
-    var body: some View {
-        HStack {
-            PrimaryButton(label: model.resuming == s.id ? "Opening…" : s.hasHome ? "Bring window to front" : "Continue in Terminal",
-                          icon: s.hasHome ? "arrow.up.right" : "play.fill", disabled: model.resuming == s.id || !s.cwdExists) { model.resume(s.id) }
-                .help(s.hasHome ? "Its old Terminal window is still open. This brings it forward and picks the session back up, in the right folder." : "Opens Terminal in the right folder and picks the session back up.")
-            Text("↵").font(.mono(12, .semibold)).foregroundColor(T.muted)
-        }
     }
 }
 
