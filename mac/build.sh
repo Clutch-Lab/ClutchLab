@@ -9,7 +9,7 @@ cd "$HERE"
 # (macOS then can't verify it, and blocks it from controlling Terminal until it's reopened).
 FINAL="dist/Clutch Lab.app"
 APP="build/stage/Clutch Lab.app"
-VERSION="${VERSION:-1.0.2}"
+VERSION="${VERSION:-1.0.3}"
 MIN_OS="13.3"
 ENGINE=("$ROOT/native/Sources/Core.swift" "$ROOT/native/Sources/Views.swift" "$ROOT/native/Sources/Search.swift" "$ROOT/native/Sources/Live.swift")
 
@@ -24,6 +24,8 @@ FLAGS=(-D CLUTCH_DEV)
 if [ "$RELEASE" = "1" ]; then
   FLAGS=()
 fi
+# SYNC_LAB=1: a test build that shows Settings › Sync without the hidden switch (never for real releases).
+if [ -n "$SYNC_LAB" ]; then FLAGS+=(-D CLUTCH_SYNC_LAB); fi
 if [ "$1" = "--dev" ]; then ARCHS=($(uname -m)); fi
 for arch in "${ARCHS[@]}"; do
   xcrun swiftc $OPT "${FLAGS[@]}" -parse-as-library -sdk "$SDK" -target "$arch-apple-macos$MIN_OS" \

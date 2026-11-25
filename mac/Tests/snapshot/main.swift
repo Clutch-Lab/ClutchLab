@@ -14,6 +14,7 @@ Task { @MainActor in
     model.start()
     model.sheet = nil
     if args.contains("--dark") { model.appearance = "dark" }
+    if args.contains("--light") { model.appearance = "light" }
     if let v = opt("view") { model.sidebar = SidebarItem.from(v) }
     if args.count > 2, !args[2].hasPrefix("--") { model.query = args[2] }
     try? await Task.sleep(nanoseconds: UInt64((Double(opt("wait") ?? "9") ?? 9) * 1_000_000_000))
@@ -44,11 +45,25 @@ Task { @MainActor in
         if let s = model.all.first(where: { $0.canFocus || $0.hasHome }) { model.focus = [AppModel.FocusChip(id: s.id, label: s.title, cwd: s.cwd)] }
     }
     if args.contains("--select") { model.selection = model.visible.first?.id }
-    if opt("sheet") == "card", let a = model.activity {
+    if let qs = opt("searchcmp") {
+        // The new full-text search next to the older word scan, on your real sessions.
+        for q in qs.split(separator: "|").map(String.init) {
+            for ft in [false, true] {
+                Search.useFullText = ft
+                let t0 = Date()
+                let r = Search.run(q).0
+                let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                print("\(ft ? "NEW" : "old") “\(q)” \(r.count) results, \(ms) ms: " + r.prefix(5).map { String(($0["title"] as? String ?? "").prefix(38)) }.joined(separator: " | "))
+            }
+        }
+        exit(0)
+    }
+    if opt("sheet") == "card" {
+        let a = Activity.summary()
         // the exported image itself, exactly as Copy/Save/Share make it
-        var o = CardOptions(); o.tf = opt("tf") ?? "7d"; o.theme = opt("theme") ?? "midnight"; o.name = "Builder"
+        var o = CardOptions(); o.tf = opt("tf") ?? "7d"; o.theme = opt("theme") ?? "midnight"; o.name = "Builder"; o.kind = opt("kind") ?? "activity"
         let p = makePeriod(a, tf: o.tf, cwdOf: { id in model.all.first { $0.id == id }?.cwd })
-        let r = ImageRenderer(content: ShareCardView(p: p, o: o, streakDays: a.streak)); r.scale = 1
+        let r = ImageRenderer(content: ShareCardView(p: p, o: o, streakDays: a.streak, f: FocusStats(a))); r.scale = 1
         try! NSBitmapImageRep(cgImage: r.cgImage!).representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out))
         exit(0)
     }
@@ -56,6 +71,20 @@ Task { @MainActor in
     let root: AnyView
     switch opt("sheet") {
     case "settings": size = NSSize(width: 560, height: 720); root = AnyView(SettingsSheet())
+    case "support":
+        let b = opt("badge") ?? "none", n = Int(b.split(separator: ":").last ?? "") ?? 1
+        License.shared.debugPreview(b.hasPrefix("founding") ? .founding(n) : b.hasPrefix("team") ? .foundingTeam(n) : b == "supporter" ? .supporter : nil)
+        size = NSSize(width: 820, height: 340)
+        root = AnyView(HStack(alignment: .top, spacing: 0) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("…").foregroundColor(T.muted).padding(.leading, 12)
+                ProjectRowsDemo()
+                SupporterFooter()
+                Spacer()
+            }.padding(.top, 20).padding(.horizontal, 12).frame(width: 260).frame(maxHeight: .infinity).background(T.panel)
+            Rectangle().fill(T.line).frame(width: 1)
+            VStack(alignment: .leading) { LicenseSection(); Spacer() }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+        }.background(T.bg))
     case "restore": size = NSSize(width: 640, height: 720); root = AnyView(RestoreSheet())
     case "help": size = NSSize(width: 520, height: 640); root = AnyView(HelpSheet())
     case "edit": size = NSSize(width: 500, height: 720); root = AnyView(EditProjectSheet(cwd: model.all.first?.cwd ?? ""))
@@ -71,9 +100,26 @@ Task { @MainActor in
     win.orderFrontRegardless()
     try? await Task.sleep(nanoseconds: 2_500_000_000)
     let v = win.contentView!
-    let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
+    let scale = Double(opt("scale") ?? "") ?? 0   // --scale=2 for crisp marketing images
+    let rep = scale > 0
+        ? NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(v.bounds.width * scale), pixelsHigh: Int(v.bounds.height * scale), bitsPerSample: 8, samplesPerPixel: 4,
+                           hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        : v.bitmapImageRepForCachingDisplay(in: v.bounds)!
+    rep.size = v.bounds.size
     v.cacheDisplay(in: v.bounds, to: rep)
     try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out))
     exit(0)
 }
 NSApplication.shared.run()
+
+/// A few made-up sidebar rows so the footer sits in context.
+struct ProjectRowsDemo: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach([("🚀", "Launch page"), ("📈", "Fundraise"), ("✉️", "Growth")], id: \.1) { e, t in
+                HStack(spacing: 10) { Text(e).frame(width: 26); Text(t).font(.system(size: 14.5, weight: .medium)); Spacer() }
+                    .padding(.horizontal, 12).frame(height: 38)
+            }
+        }
+    }
+}

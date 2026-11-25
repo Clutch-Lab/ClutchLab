@@ -182,6 +182,8 @@ final class RestoreTally {
 }
 
 struct RestoreSheet: View {
+    @State private var renaming: String?   // the window whose session is being renamed
+    @State private var draft = ""
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var plan: [Live.PlanRow]?
@@ -272,7 +274,7 @@ struct RestoreSheet: View {
         if gone.contains(r.tty) && sent[r.tty] == nil {
             HStack(spacing: 10) {
                 Image(systemName: "checkmark.circle").foregroundColor(T.muted)
-                Text("🪟 \(r.window.isEmpty ? "Terminal window" : r.window)").font(.system(size: 12.5, weight: .semibold)).lineLimit(1).foregroundColor(T.muted)
+                Text("🪟 \(r.sid.flatMap { id in model.all.first { $0.id == id }?.title } ?? (r.window.isEmpty ? "Terminal window" : r.window))").font(.system(size: 12.5, weight: .semibold)).lineLimit(1).foregroundColor(T.muted)
                 Text("Closed").font(.system(size: 12)).foregroundColor(T.muted)
                 Spacer()
             }
@@ -285,11 +287,16 @@ struct RestoreSheet: View {
         let pick = picks[r.tty] ?? ""
         let done = sent[r.tty]
         VStack(alignment: .leading, spacing: 8) {
+            // Lead with your name for the session (display name if you gave one); Terminal's own window title is only a hint.
+            let named = pick.isEmpty ? nil : title(pick)
+            let win = r.window.isEmpty ? "Terminal window" : r.window
             HStack(spacing: 12) {
-                Text("🪟 \(r.window.isEmpty ? "Terminal window" : r.window)").font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                Text("🪟 \(named ?? win)").font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                    .help(named != nil && named != win ? "Terminal calls this window “\(win)”" : "")
                 if let f = r.folder { Text("📁 \(f == "~" ? "Home folder" : f)").font(.system(size: 12.5)).foregroundColor(T.muted) }
                 if let at = r.restoredAt { Text("↻ Reopened after restart · \(at)").font(.system(size: 12)).foregroundColor(T.muted).lineLimit(1).help("macOS reopened this window when your computer restarted") }
             }
+            HStack(spacing: 6) {
             Picker("", selection: Binding(get: { pick }, set: { v in
                 picks[r.tty] = v
                 if !v.isEmpty && r.leftAlone { Live.shared.setLeftAlone([r.tty], undo: true) }
@@ -305,6 +312,19 @@ struct RestoreSheet: View {
                 }
             }
             .labelsHidden().disabled(done != nil)
+                if !pick.isEmpty {
+                    IconButton(icon: "pencil", help: "Rename this session") { draft = title(pick); renaming = r.tty }
+                }
+            }
+            if renaming == r.tty, !pick.isEmpty {
+                // Rename right here, before or after restoring (display name only, same as renaming on its card).
+                HStack(spacing: 6) {
+                    TextField("Session name", text: $draft).textFieldStyle(.roundedBorder)
+                        .onSubmit { model.rename(pick, to: draft); renaming = nil }
+                    Quick(label: "Save", style: .go) { model.rename(pick, to: draft); renaming = nil }
+                    Quick(label: "Cancel") { renaming = nil }
+                }
+            }
             if let n = notes[r.tty] { Text(n).font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.attn).fixedSize(horizontal: false, vertical: true) }
             if let done {
                 Text(done).font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.live)

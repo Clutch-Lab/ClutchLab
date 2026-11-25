@@ -16,17 +16,11 @@ struct ClutchApp: App {
 
     var body: some Scene {
         WindowGroup("Clutch Lab", id: "main") {
-            Group {
-                if license.isActive {
-                    RootView()
-                        .environmentObject(model)
-                        .onAppear { model.start() }
-                } else {
-                    ActivateView()
-                }
-            }
-            .frame(minWidth: 1020, minHeight: 680)
-            .task { await license.revalidateIfDue() }
+            RootView()
+                .environmentObject(model)
+                .onAppear { model.start() }
+                .frame(minWidth: 1020, minHeight: 680)
+                .task { await license.refreshIfDue() }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
@@ -47,10 +41,9 @@ struct ClutchApp: App {
         }
         // The main window comes first so it opens at launch; the menu bar icon is extra.
         MenuBarExtra(isInserted: $menuBar) {
-            if license.isActive { MenuBarPanel().environmentObject(model).onAppear { model.start() } }
-            else { ActivateView(compact: true) }
+            MenuBarPanel().environmentObject(model).onAppear { model.start() }
         } label: {
-            MenuBarLabel().environmentObject(model).onAppear { if license.isActive { model.start() } }
+            MenuBarLabel().environmentObject(model).onAppear { model.start() }
         }
         .menuBarExtraStyle(.window)
     }
@@ -526,7 +519,7 @@ func highlighted(_ text: String, _ terms: [String]) -> AttributedString {
     let lower = text.lowercased()
     for t in terms where t.count >= 2 {
         var from = lower.startIndex
-        while from < lower.endIndex, let r = lower.range(of: t.lowercased(), range: from..<lower.endIndex) {
+        while from < lower.endIndex, let r = Search.wordRange(lower, t.lowercased(), from: from) {
             if let lo = AttributedString.Index(r.lowerBound, within: a), let hi = AttributedString.Index(r.upperBound, within: a) {
                 a[lo..<hi].backgroundColor = T.hit
             }
@@ -568,6 +561,7 @@ struct SidebarView: View {
                 }
                 SideHeading(text: "Projects")
                 ForEach(tree.filter { !$0.pinned }) { ProjectRow(row: $0) }
+                SupporterFooter()
             }
             .padding(.horizontal, 12).padding(.top, 18).padding(.bottom, 30)
         }
@@ -980,6 +974,7 @@ struct SessionCard: View {
                             Image(systemName: "star.fill").font(.system(size: 15)).foregroundColor(s.favorite ? .gold : T.lineStrong)
                         }.buttonStyle(.plain).help(s.favorite ? "Remove from favorites (F)" : "Add to favorites (F)")
                     }
+                    if s.attention?.tty != nil || s.canFocus { GoArrow(s: s) }
                 }
                 .frame(height: 22)
             }
@@ -1099,6 +1094,24 @@ struct CardMeta: View {
     }
 }
 
+/// Go to window, as a round arrow: green when it's live, red when it needs you.
+struct GoArrow: View {
+    @EnvironmentObject var model: AppModel
+    let s: SessionItem
+    @State private var hover = false
+    var body: some View {
+        let c: Color = s.attention != nil ? T.attn : T.live
+        Button { model.focusWindow(s.id) } label: {
+            Image(systemName: "arrow.up.right").font(.system(size: 12, weight: .bold)).foregroundColor(.white)
+                .frame(width: 26, height: 26).background(Circle().fill(c.opacity(hover ? 1 : 0.88)))
+                .scaleEffect(hover ? 1.06 : 1)
+        }
+        .buttonStyle(.plain).onHover { hover = $0 }
+        .help(s.attention?.text ?? "Go to its Terminal window")
+        .animation(.easeOut(duration: 0.12), value: hover)
+    }
+}
+
 /// Focus toggle, everywhere it appears. Resting, it shows the state (a gold "In focus" pill, or a faint icon);
 /// hovering shows exactly what a click will do ("Focus", or "Minimize"), like Following → Unfollow.
 struct FocusPill: View {
@@ -1143,9 +1156,7 @@ struct QuickAction: View {
     @EnvironmentObject var model: AppModel
     let s: SessionItem, hover: Bool
     var body: some View {
-        if s.attention?.tty != nil { Quick(label: "Go to window", icon: "arrow.up.right", style: .attn, help: s.attention?.text ?? "") { model.focusWindow(s.id) } }
-        else if s.canFocus { Quick(label: "Go to window", icon: "arrow.up.right", style: .go, help: "Bring its Terminal window to the front") { model.focusWindow(s.id) } }
-        else if s.running || !s.cwdExists { EmptyView() }
+        if s.attention?.tty != nil || s.canFocus || s.running || !s.cwdExists { EmptyView() }   // go-to-window is the arrow after the star
         else if s.hasHome {
             // Its old window came back after a restart, but Claude isn't running in it: look first, or pick it back up.
             // One button. Peeking at the old window first is in the right-click menu (Show Window).

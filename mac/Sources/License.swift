@@ -2,115 +2,163 @@ import SwiftUI
 import AppKit
 import Sparkle
 
-// MARK: - Licence (Polar license keys)
+// MARK: - Supporter keys (Clutch Lab is free; a key from Polar adds a badge and, later, early features)
 //
 // The only times Clutch Lab goes online:
-//  • activating or deactivating a key (sends the key and this Mac's name to Polar, our payment partner)
-//  • a quiet re-check about once a week, so refunded keys stop working
+//  • checking a supporter key, if you add one (sends only the key to Polar, our payment partner), then a quiet re-check about once a week
+//  • with a key: reading clutchlab.io/founding.json about once a day to show your Founding badge (sends nothing about you)
 //  • the daily update check (Sparkle reads clutchlab.io/appcast.xml; sends nothing about you)
-// Nothing about your sessions is ever sent. If the internet is down, the app keeps working.
+// Nothing about your sessions is ever sent. With no key, Clutch Lab only checks for updates.
+
+import CryptoKit
 
 enum Polar {
     /// Your Polar organization ID (Polar → Settings → General). Release builds refuse to build with the placeholder.
     static let organizationID = "c372af18-6785-41d8-9dd9-a6d191247a8e"
     static let api = URL(string: "https://api.polar.sh/v1/customer-portal/license-keys/")!
-    /// Where buyers find their key and downloads.
+    /// Where supporters find their key.
     static let portal = URL(string: "https://polar.sh/clutchlab/portal")!
-    static let buy = URL(string: "https://clutchlab.io/#pricing")!
+    static let support = URL(string: "https://clutchlab.io/#pricing")!
+    static let founding = URL(string: "https://clutchlab.io/founding.json")!
+    /// Products whose keys we know today (for reference; any granted key from our Polar organization counts,
+    /// so new products like Supporter and Founding work without an app update).
+    static let knownBenefits: [String: String] = [
+        "e0e3203a-a1bd-4257-a62d-7a8a0d924843": "Mac",
+        "b55da816-372c-40d0-bdc2-5fe22cf68195": "Team of 5",
+        "e8fd5d97-d7e2-4fda-84e1-43a1b2acd18e": "Team of 10",
+    ]
+}
+
+/// Features open to anyone with a valid supporter key. Nothing is gated yet.
+enum EarlyAccess {
+    @MainActor static var enabled: Bool { License.shared.isSupporter }
 }
 
 @MainActor
 final class License: ObservableObject {
     static let shared = License()
 
+    enum Badge: Equatable {
+        case founding(Int), foundingTeam(Int), supporter
+        var label: String {
+            switch self {
+            case .founding(let n): return "Founding member #\(n)"
+            case .foundingTeam(let n): return "Founding team #\(n)"
+            case .supporter: return "Supporter"
+            }
+        }
+        var isFounding: Bool { self != .supporter }
+    }
+
     @Published private(set) var key: String?
-    @Published private(set) var activationID: String?
+    @Published private(set) var valid = false
+    @Published private(set) var badge: Badge?
     @Published var busy = false
     @Published var error: String?
 
-    var isActive: Bool {
-        #if CLUTCH_DEV
-        return true
-        #else
-        return activationID != nil
-        #endif
-    }
+    /// Clutch Lab works fully without a key; this is only for the badge and early access.
+    var isSupporter: Bool { key != nil && valid }
     var maskedKey: String {
         guard let k = key, k.count > 8 else { return key ?? "" }
         return String(repeating: "•", count: 8) + k.suffix(6)
     }
-    static var macName: String { Host.current().localizedName ?? "Mac" }
 
     private let d = UserDefaults.standard
     private init() {
         key = d.string(forKey: "license.key")
-        activationID = d.string(forKey: "license.activation")
+        // People who activated a paid key before Clutch Lab went free are supporters too.
+        valid = key != nil && (d.bool(forKey: "supporter.valid") || d.string(forKey: "license.activation") != nil)
+        badge = valid ? Self.decode(d.string(forKey: "supporter.badge")) ?? .supporter : nil
     }
 
     // MARK: actions
 
-    func activate(_ raw: String) async {
+    func add(_ raw: String) async {
         let k = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !k.isEmpty else { error = "Paste your license key first."; return }
+        guard !k.isEmpty else { error = "Paste your supporter key first."; return }
         busy = true; error = nil; defer { busy = false }
         do {
-            let (code, json) = try await post("activate", ["key": k, "organization_id": Polar.organizationID, "label": License.macName])
+            let (code, json) = try await post("validate", ["key": k, "organization_id": Polar.organizationID])
             switch code {
             case 200...299:
-                guard let id = json["id"] as? String else { error = "Polar sent an unexpected reply. Please try again."; return }
-                save(key: k, activation: id)
-            case 403: error = "This key is already on 3 Macs. Open Clutch Lab on one you no longer use and choose Settings → Deactivate this Mac, then try again."
+                guard (json["status"] as? String ?? "granted") == "granted" else { error = "This key isn’t active anymore. If you think that’s a mistake, email hello@clutchlab.io."; return }
+                d.set(k, forKey: "license.key"); d.set(true, forKey: "supporter.valid"); d.set(Date().timeIntervalSince1970, forKey: "license.checked")
+                key = k; valid = true
+                if badge == nil { setBadge(.supporter) }
+                await refreshBadge(force: true)
             case 404: error = "That key wasn’t found. Check you copied the whole key from your receipt email."
             case 422: error = "That doesn’t look like a Clutch Lab key. Check your receipt email."
-            default: error = "Couldn’t activate right now (\(code)). Please try again in a minute."
+            default: error = "Couldn’t check the key right now (\(code)). Please try again in a minute."
             }
         } catch {
-            self.error = "Couldn’t reach the license server. Check your internet connection and try again."
+            self.error = "Couldn’t reach Polar. Check your internet connection and try again."
         }
     }
 
-    func deactivate() async {
-        guard let k = key, let id = activationID else { clear(); return }
-        busy = true; error = nil; defer { busy = false }
-        do {
-            let (code, _) = try await post("deactivate", ["key": k, "organization_id": Polar.organizationID, "activation_id": id])
-            // 404: already removed on Polar's side. Either way this Mac's seat is free.
-            if (200...299).contains(code) || code == 404 { clear() }
-            else { error = "Couldn’t deactivate right now (\(code)). Please try again." }
-        } catch {
-            self.error = "Couldn’t reach the license server, so this Mac is still counted. Try again when you’re online."
-        }
+    /// Forget the key on this Mac. Clutch Lab keeps working exactly the same.
+    func remove() {
+        for k in ["license.key", "license.activation", "license.checked", "supporter.valid", "supporter.badge", "supporter.badgeChecked"] { d.removeObject(forKey: k) }
+        key = nil; valid = false; badge = nil; error = nil
     }
 
-    /// Quiet weekly check. Only a clear "no" from Polar (refunded, disabled, or deactivated) turns the app off;
-    /// being offline never does.
-    func revalidateIfDue() async {
-        #if CLUTCH_DEV
-        return
-        #else
-        guard let k = key, let id = activationID else { return }
-        let last = d.double(forKey: "license.checked")
-        guard Date().timeIntervalSince1970 - last > 7 * 86_400 else { return }
-        guard let (code, json) = try? await post("validate", ["key": k, "organization_id": Polar.organizationID, "activation_id": id]) else { return }
-        if (200...299).contains(code) {
-            if let status = json["status"] as? String, status != "granted" { clear(reason: "This license key is no longer active. If you think that’s a mistake, email hello@clutchlab.io.") }
-            else { d.set(Date().timeIntervalSince1970, forKey: "license.checked") }
-        } else if code == 404 {
-            clear(reason: "This Mac was deactivated. Enter your key to use Clutch Lab here again.")
+    /// Quiet checks at launch: the key about once a week, the badge about once a day.
+    /// Being offline never changes anything; only a clear "no" from Polar removes the badge.
+    func refreshIfDue() async {
+        guard let k = key else { return }
+        if Date().timeIntervalSince1970 - d.double(forKey: "license.checked") > 7 * 86_400,
+           let (code, json) = try? await post("validate", ["key": k, "organization_id": Polar.organizationID]) {
+            if (200...299).contains(code) {
+                let ok = (json["status"] as? String ?? "granted") == "granted"
+                valid = ok; d.set(ok, forKey: "supporter.valid"); d.set(Date().timeIntervalSince1970, forKey: "license.checked")
+                if !ok { badge = nil }
+            } else if code == 404 {
+                valid = false; badge = nil; d.set(false, forKey: "supporter.valid")
+            }
         }
-        #endif
+        if valid { await refreshBadge(force: false) }
     }
+
+    /// Founding numbers come from clutchlab.io/founding.json: {members: {sha256(key): {n, team}}}.
+    /// Only a hash of the key is compared, on this Mac; nothing is sent.
+    func refreshBadge(force: Bool) async {
+        guard let k = key, valid else { return }
+        if !force && Date().timeIntervalSince1970 - d.double(forKey: "supporter.badgeChecked") < 86_400 { return }
+        var r = URLRequest(url: Polar.founding, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        r.httpMethod = "GET"
+        guard let (data, resp) = try? await URLSession.shared.data(for: r), (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        let members = json["members"] as? [String: Any] ?? [:]
+        let hash = SHA256.hash(data: Data(k.utf8)).map { String(format: "%02x", $0) }.joined()
+        if let m = members[hash] as? [String: Any], let n = (m["n"] as? Int) ?? (m["n"] as? Double).map(Int.init) {
+            setBadge((m["team"] as? Bool ?? false) ? .foundingTeam(n) : .founding(n))
+        } else {
+            setBadge(.supporter)
+        }
+        d.set(Date().timeIntervalSince1970, forKey: "supporter.badgeChecked")
+    }
+
+    #if CLUTCH_DEV
+    /// Screenshots only: pretend a key and badge are present (nothing is saved).
+    func debugPreview(_ b: Badge?) { key = b == nil ? nil : "DEMO0000-0000-0000-0000-0000C1A7B2"; valid = b != nil; badge = b }
+    #endif
 
     // MARK: plumbing
 
-    private func save(key k: String, activation id: String) {
-        d.set(k, forKey: "license.key"); d.set(id, forKey: "license.activation")
-        d.set(Date().timeIntervalSince1970, forKey: "license.checked")
-        key = k; activationID = id
+    private func setBadge(_ b: Badge) {
+        badge = b
+        let s: String
+        switch b { case .founding(let n): s = "founding:\(n)"; case .foundingTeam(let n): s = "team:\(n)"; case .supporter: s = "supporter" }
+        d.set(s, forKey: "supporter.badge")
     }
-    private func clear(reason: String? = nil) {
-        d.removeObject(forKey: "license.activation"); d.removeObject(forKey: "license.checked")
-        activationID = nil; error = reason
+    private static func decode(_ s: String?) -> Badge? {
+        guard let s else { return nil }
+        let parts = s.split(separator: ":"), n = parts.count > 1 ? Int(parts[1]) : nil
+        switch parts.first {
+        case "founding": return n.map { .founding($0) }
+        case "team": return n.map { .foundingTeam($0) }
+        case "supporter": return .supporter
+        default: return nil
+        }
     }
     private func post(_ path: String, _ body: [String: Any]) async throws -> (Int, [String: Any]) {
         var r = URLRequest(url: Polar.api.appendingPathComponent(path), timeoutInterval: 20)
@@ -123,85 +171,128 @@ final class License: ObservableObject {
     }
 }
 
-// MARK: - Activation screen (shown instead of the app until a key is entered)
+// MARK: - Badge pill (gold for Founding, quiet with a heart for Supporter)
 
-struct ActivateView: View {
-    @ObservedObject var license = License.shared
-    @State private var text = ""
-    var compact = false
+struct SupporterBadge: View {
+    let badge: License.Badge
+    var small = false
     var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 12 : 16) {
-            HStack(spacing: 0) {
-                Text("CLUTCH").font(.system(size: compact ? 17 : 22, weight: .black)).kerning(0.4)
-                Text("lab").font(.custom("Georgia-Italic", size: compact ? 19 : 25)).padding(.leading, 2)
+        let gold = Color(hex: "#f3d58a")!
+        HStack(spacing: small ? 5 : 6) {
+            if badge.isFounding {
+                FoundingGem(gold: gold).frame(width: small ? 13 : 15, height: small ? 13 : 15)
+                switch badge {
+                case .founding(let n), .foundingTeam(let n):
+                    (Text(badge == .foundingTeam(n) ? "Founding team " : "Founding member ").foregroundColor(gold) + Text("#\(n)").foregroundColor(.white))
+                default: EmptyView()
+                }
+            } else {
+                Image(systemName: "heart.fill").font(.system(size: small ? 10 : 11.5, weight: .bold)).foregroundColor(Color(hex: "#ff4d5e")!)
+                Text("Supporter").foregroundColor(.white)
             }
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Enter your license key").font(.system(size: compact ? 16 : 22, weight: .heavy)).kerning(-0.3)
-                Text("It’s in your receipt email from Polar. One key works on up to 3 of your Macs.")
-                    .font(.system(size: 13)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
-            }
-            TextField("XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX", text: $text)
-                .textFieldStyle(.plain).font(.system(size: 14, design: .monospaced))
-                .padding(.horizontal, 12).padding(.vertical, 10)
-                .background(RoundedRectangle(cornerRadius: 10).fill(T.panel2))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(T.lineStrong, lineWidth: 1))
-                .onSubmit { go() }
-            if let e = license.error {
-                Text(e).font(.system(size: 12.5)).foregroundColor(T.attn).fixedSize(horizontal: false, vertical: true)
-            }
-            HStack(spacing: 10) {
-                PrimaryButton(label: license.busy ? "Activating…" : "Activate", disabled: license.busy) { go() }
-                    .keyboardShortcut(.defaultAction)
-                Spacer()
-                Button("Find my key") { NSWorkspace.shared.open(Polar.portal) }.buttonStyle(.link).font(.system(size: 12.5))
-                Button("Buy Clutch Lab") { NSWorkspace.shared.open(Polar.buy) }.buttonStyle(.link).font(.system(size: 12.5))
-            }
-            Text("🔒 Activating sends only your key and this Mac’s name (\(License.macName)). Your sessions never leave this Mac.")
-                .font(.system(size: 11.5)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
         }
-        .padding(compact ? 18 : 32)
-        .frame(width: compact ? 340 : 480)
-        .background(RoundedRectangle(cornerRadius: 18).fill(T.panel))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(T.line, lineWidth: 1))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(T.bg)
-        .foregroundColor(T.text)
-        .onAppear { if text.isEmpty, let k = license.key { text = k } }
+        .font(.system(size: small ? 11.5 : 12.5, weight: .semibold)).lineLimit(1)
+        .padding(.horizontal, small ? 9 : 11).frame(height: small ? 24 : 28)
+        .background(Capsule().fill(badge.isFounding ? Color(hex: "#0b0b0d")! : Color(hex: "#26262b")!))
+        .overlay(Capsule().stroke(badge.isFounding ? gold.opacity(0.35) : Color.white.opacity(0.08), lineWidth: 1))
     }
-    private func go() { Task { await license.activate(text) } }
 }
 
-/// Settings section: which key, this Mac, deactivate, version and updates.
+/// The website's faceted gem (16×16 viewBox), drawn natively.
+struct FoundingGem: View {
+    let gold: Color
+    var body: some View {
+        Canvas { ctx, size in
+            let k = size.width / 16
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * k, y: y * k) }
+            var gem = Path()
+            gem.move(to: pt(4.6, 2.2)); gem.addLine(to: pt(11.4, 2.2)); gem.addLine(to: pt(14.5, 6.2)); gem.addLine(to: pt(8, 14)); gem.addLine(to: pt(1.5, 6.2)); gem.closeSubpath()
+            ctx.fill(gem, with: .color(gold))
+            var f = Path()
+            f.move(to: pt(1.5, 6.2)); f.addLine(to: pt(14.5, 6.2))
+            f.move(to: pt(6, 2.2)); f.addLine(to: pt(5, 6.2)); f.addLine(to: pt(8, 14)); f.addLine(to: pt(11, 6.2)); f.addLine(to: pt(10, 2.2))
+            ctx.stroke(f, with: .color(Color(hex: "#121212")!.opacity(0.45)), style: StrokeStyle(lineWidth: 0.8 * k, lineJoin: .round))
+        }
+    }
+}
+
+/// Bottom of the sidebar: your badge, or a quiet way to add a key.
+struct SupporterFooter: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var license = License.shared
+    @State private var hover = false
+    var body: some View {
+        Button { model.sheet = .settings } label: {
+            if let b = license.badge, license.isSupporter {
+                SupporterBadge(badge: b, small: true)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "heart").font(.system(size: 11, weight: .semibold))
+                    Text("Have a supporter key?").font(.system(size: 12, weight: .medium))
+                }
+                .foregroundColor(hover ? T.text : T.muted)
+            }
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help("Clutch Lab is free. Supporters get a badge and early features. Opens Settings.")
+        .padding(.leading, 12).padding(.top, 26)
+    }
+}
+
+/// Settings section: version, updates, and the optional supporter key.
 struct LicenseSection: View {
     @ObservedObject var license = License.shared
+    @State private var text = ""
     @State private var confirm = false
     var body: some View {
-        SetSection(title: "License & updates") {
+        SetSection(title: "Updates & support") {
             RowCard {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Clutch Lab \(AppUpdater.current)").font(.system(size: 13, weight: .semibold))
-                    Text(license.key == nil ? "Developer build" : "Key \(license.maskedKey) · active on \(License.macName)")
-                        .font(.system(size: 12)).foregroundColor(T.muted)
-                    Text("Updates install with one click. Clutch Lab checks once a day.").font(.system(size: 12)).foregroundColor(T.muted)
+                    Text("Free. Checks for updates once a day.").font(.system(size: 12)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Quick(label: "Check for updates") { AppUpdater.check() }
             }
-            if license.key != nil {
-                HStack(spacing: 10) {
-                    Quick(label: license.busy ? "Deactivating…" : "Deactivate this Mac", style: .attn) { confirm = true }
-                    Text("Frees this Mac’s spot so you can use your key on another one.").font(.system(size: 12)).foregroundColor(T.muted)
+            if license.isSupporter, let b = license.badge {
+                RowCard {
+                    VStack(alignment: .leading, spacing: 6) {
+                        SupporterBadge(badge: b)
+                        Text("Key \(license.maskedKey). Thank you for supporting Clutch Lab 💛").font(.system(size: 12)).foregroundColor(T.muted)
+                    }
+                    Spacer()
+                    Quick(label: "Remove key") { confirm = true }
                 }
-                if let e = license.error { Text(e).font(.system(size: 12)).foregroundColor(T.attn).fixedSize(horizontal: false, vertical: true) }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Supporter key (optional)").font(.system(size: 12.5, weight: .semibold))
+                    Text("Supporters get a badge here and early access to new features. It’s in your receipt email from Polar.")
+                        .font(.system(size: 12)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        TextField("XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX", text: $text)
+                            .textFieldStyle(.roundedBorder).font(.system(size: 12.5, design: .monospaced))
+                            .onSubmit { go() }
+                        Quick(label: license.busy ? "Checking…" : "Add key") { go() }
+                    }
+                    if let e = license.error { Text(e).font(.system(size: 12)).foregroundColor(T.attn).fixedSize(horizontal: false, vertical: true) }
+                    HStack(spacing: 14) {
+                        Button("Find my key") { NSWorkspace.shared.open(Polar.portal) }.buttonStyle(.link).font(.system(size: 12))
+                        Button("Become a supporter") { NSWorkspace.shared.open(Polar.support) }.buttonStyle(.link).font(.system(size: 12))
+                    }
+                    Text("🔒 Checking a key sends only the key to Polar. Your sessions never leave this Mac.")
+                        .font(.system(size: 11.5)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
-        .alert("Deactivate Clutch Lab on this Mac?", isPresented: $confirm) {
-            Button("Deactivate", role: .destructive) { Task { await license.deactivate() } }
+        .alert("Remove your supporter key from this Mac?", isPresented: $confirm) {
+            Button("Remove", role: .destructive) { license.remove() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Clutch Lab will ask for your key again here. Your names, pins and settings stay on this Mac.")
+            Text("Clutch Lab keeps working exactly the same. You can add the key again any time.")
         }
     }
+    private func go() { guard !license.busy else { return }; Task { await license.add(text); if license.isSupporter { text = "" } } }
 }
 
 // MARK: - Updates (Sparkle: checks clutchlab.io/appcast.xml daily, one click to install and relaunch)

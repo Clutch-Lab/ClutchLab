@@ -851,6 +851,16 @@ final class Live {
         guard Terminal.isRunning, let wins = try? Terminal.windows() else { LiveState.shared.windows = []; LiveState.shared.minimized = []; return }
         LiveState.shared.windows = wins.map { $0.ttys }
         LiveState.shared.minimized = Set(wins.filter { $0.mini }.flatMap { $0.ttys })
+        // Focus ends by itself once you've brought its windows back some other way (e.g. in Terminal),
+        // so cards don't keep saying "In focus" when nothing is.
+        focusLock.lock()
+        let stillMini = Set(wins.filter { $0.mini }.map { $0.id })
+        let mini = focusMinimized.filter { stillMini.contains($0) }
+        let openTtys = Set(wins.flatMap { $0.ttys })
+        let sessions = focusSessions.filter { sessionTty($0).map(openTtys.contains) ?? false }
+        if mini.isEmpty && !focusSessions.isEmpty { saveFocus([], []) }
+        else if mini != focusMinimized || sessions != focusSessions { saveFocus(sessions, mini) }
+        focusLock.unlock()
     }
 
     /// Set by the app: hand the front of the screen to Terminal (macOS ignores Terminal asking for it itself).

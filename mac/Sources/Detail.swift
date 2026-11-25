@@ -137,6 +137,15 @@ struct BoardRow: View {
             } else {
                 Text(st).font(.mono(12, .bold)).kerning(1).foregroundColor(color).lineLimit(1)
             }
+            if s.canFocus || s.attention?.tty != nil {
+                // Jump straight to its Terminal window.
+                Button { model.focusWindow(s.id) } label: {
+                    Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .bold))
+                        .foregroundColor(hover ? Color(hex: "#111")! : Color(hex: "#8e8e93")!)
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(hover ? Color(hex: "#3ddc84")! : Color.white.opacity(0.06)))
+                }.buttonStyle(.plain).help("Go to its window")
+            }
         }
         .opacity(dim ? 0.55 : 1)
         .padding(.horizontal, 20).padding(.vertical, 11)

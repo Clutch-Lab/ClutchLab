@@ -18,6 +18,44 @@ func hourName(_ h: Int) -> String {
     return (Calendar.current.date(from: c) ?? Date()).formatted(.dateTime.hour())
 }
 
+/// When someone is most focused: their busiest 3-hour stretch of the day, from every prompt Claude Code still keeps.
+struct FocusStats {
+    let hours: [Int], weekdays: [Int]
+    let start: Int, len = 3          // the focus window starts at this hour (wraps past midnight)
+    let total: Int, inWindow: Int, peak: Int, bestDay: Int
+    let since: String                // "Oct 27": the oldest day counted
+
+    init?(_ a: ActivityData) {
+        let h = a.hours.count == 24 ? a.hours : Array(repeating: 0, count: 24)
+        let total = h.reduce(0, +)
+        guard total > 0 else { return nil }
+        hours = h; weekdays = a.weekdays.count == 7 ? a.weekdays : Array(repeating: 0, count: 7); self.total = total
+        let sum: (Int) -> Int = { s in (0..<3).reduce(0) { $0 + h[(s + $1) % 24] } }
+        let best = (0..<24).max { sum($0) < sum($1) || (sum($0) == sum($1) && $0 > $1) } ?? 0
+        start = best; inWindow = sum(best)
+        peak = h.firstIndex(of: h.max() ?? 0) ?? 0
+        bestDay = weekdays.firstIndex(of: weekdays.max() ?? 0) ?? 0
+        let oldest = a.days.filter { $0.value.n > 0 }.keys.min().flatMap { Activity.dayFmt.date(from: $0) }
+        since = oldest.map { $0.formatted(.dateTime.month(.abbreviated).day()) } ?? ""
+    }
+
+    func inside(_ hour: Int) -> Bool { (hour - start + 24) % 24 < len }
+    var share: Int { Int((Double(inWindow) / Double(max(1, total)) * 100).rounded()) }
+    /// "10 PM – 1 AM"
+    var range: String { "\(hourName(start)) – \(hourName((start + len) % 24))" }
+    var dayName: String { ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][bestDay] }
+    /// Named by the middle of the window.
+    var persona: (emoji: String, name: String, short: String) {
+        switch (start + 1) % 24 {
+        case 5...8: return ("🐦", "Early bird", "early bird")
+        case 9...11: return ("☕️", "Morning person", "morning person")
+        case 12...16: return ("🌤️", "Afternoon flow", "afternoon builder")
+        case 17...20: return ("🌆", "Evening builder", "evening builder")
+        default: return ("🦉", "Night owl", "night owl")
+        }
+    }
+}
+
 /// Timeframes everyone can fill (Claude Code keeps 30 days by default): 30d, 7d, yesterday (and today).
 func makePeriod(_ a: ActivityData, tf: String, cwdOf: (String) -> String?) -> Period {
     let cal = Calendar.current, today = a.today

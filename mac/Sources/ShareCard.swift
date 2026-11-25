@@ -22,6 +22,7 @@ struct CardTheme {
 }
 
 struct CardOptions {
+    var kind = "activity"            // "activity" or "focus"
     var chart = "bars", tf = "30d", headline = "messages", theme = "midnight", name = "", avatar = "", marker = ""
     var photo: NSImage?
     // project cards
@@ -90,6 +91,7 @@ func monoPath(_ xs: [CGFloat], _ ys: [CGFloat]) -> Path {
 
 struct ShareCardView: View {
     let p: Period, o: CardOptions, streakDays: Int
+    var f: FocusStats? = nil
     var T0: CardTheme { CardTheme.named(o.theme) }
     var body: some View {
         let T = T0
@@ -101,9 +103,15 @@ struct ShareCardView: View {
                 RoundedRectangle(cornerRadius: 46, style: .continuous).fill(LinearGradient(colors: [T.card2, T.card], startPoint: .top, endPoint: .bottom))
                 Image(nsImage: Grain.image).resizable(resizingMode: .tile).opacity(0.5).clipShape(RoundedRectangle(cornerRadius: 46, style: .continuous))
                 header(T).offset(x: 56, y: 56)
-                chart(T).frame(width: 940, height: 350).offset(x: 40, y: 250)
-                chartLabels(T).frame(width: 940).offset(x: 40, y: 615)
-                glass(T).frame(width: 940, height: 360).offset(x: 40, y: 690)
+                if o.kind == "focus", let f {
+                    focusTitle(T, f).frame(width: 908, alignment: .leading).offset(x: 56, y: 214)
+                    FocusClock(f: f, T: T).frame(width: 470, height: 470).offset(x: 275, y: 400)
+                    focusGlass(T, f).frame(width: 940, height: 170).offset(x: 40, y: 890)
+                } else {
+                    chart(T).frame(width: 940, height: 350).offset(x: 40, y: 250)
+                    chartLabels(T).frame(width: 940).offset(x: 40, y: 615)
+                    glass(T).frame(width: 940, height: 360).offset(x: 40, y: 690)
+                }
             }
             .frame(width: 1020, height: 1088)
             .offset(x: 30, y: 30)
@@ -155,7 +163,7 @@ struct ShareCardView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text(String(displayName.prefix(22))).font(.system(size: 46, weight: .bold)).foregroundColor(T.text).lineLimit(1)
                 HStack(spacing: 16) {
-                    Text(p.pill).font(.system(size: 26, weight: .semibold)).foregroundColor(T.accent)
+                    Text(o.kind == "focus" ? "Focus hours" : p.pill).font(.system(size: 26, weight: .semibold)).foregroundColor(T.accent)
                         .padding(.horizontal, 17).frame(height: 44).background(RoundedRectangle(cornerRadius: 10).fill(T.accent.opacity(0.15)))
                     if o.project != nil, !o.by.trimmingCharacters(in: .whitespaces).isEmpty {
                         HStack(spacing: 10) {
@@ -171,7 +179,7 @@ struct ShareCardView: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 18) {
-                Text(p.date).font(.system(size: 30, weight: .medium)).foregroundColor(T.muted)
+                Text(o.kind == "focus" ? (f.map { $0.since.isEmpty ? "" : "Since \($0.since)" } ?? "") : p.date).font(.system(size: 30, weight: .medium)).foregroundColor(T.muted)
                 AppMark(size: 48)
             }
         }
@@ -320,6 +328,78 @@ struct ShareCardView: View {
     }
 }
 
+extension ShareCardView {
+    func focusTitle(_ T: CardTheme, _ f: FocusStats) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 26) {
+                Text(f.persona.emoji).font(.system(size: 104))
+                Text(f.persona.name).font(.system(size: 104, weight: .heavy)).kerning(-3).foregroundColor(T.text).lineLimit(1).minimumScaleFactor(0.6)
+            }
+            (Text("Most focused ").foregroundColor(T.muted) + Text(f.range).foregroundColor(T.accent).fontWeight(.bold))
+                .font(.system(size: 44, design: .serif).italic())
+        }
+    }
+
+    func focusGlass(_ T: CardTheme, _ f: FocusStats) -> some View {
+        let stats: [(String, String)] = [("Peak hour", hourName(f.peak)), ("Best day", f.dayName), ("Share of prompts", "\(f.share)%")]
+        return HStack(spacing: 0) {
+            ForEach(stats.indices, id: \.self) { i in
+                VStack(spacing: 14) {
+                    Text(stats[i].0).font(.system(size: 26, weight: .medium)).foregroundColor(T.muted)
+                    Text(stats[i].1).font(.system(size: 40, weight: .bold)).foregroundColor(T.text)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .leading) { if i > 0 { Rectangle().fill(T.glassLine).frame(width: 2) } }
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 34, style: .continuous).fill(T.glass))
+        .overlay(RoundedRectangle(cornerRadius: 34, style: .continuous).stroke(T.glassLine, lineWidth: 2))
+        .clipShape(RoundedRectangle(cornerRadius: 34, style: .continuous))
+    }
+}
+
+/// A 24-hour clock: one bar per hour, longer and brighter the more you prompted; the focus window glows.
+struct FocusClock: View {
+    let f: FocusStats, T: CardTheme
+    var body: some View {
+        Canvas { ctx, size in
+            let c = CGPoint(x: size.width / 2, y: size.height / 2)
+            let rIn: CGFloat = size.width * 0.27, rMax: CGFloat = size.width * 0.44
+            let m = CGFloat(max(1, f.hours.max() ?? 1))
+            // the window behind its bars
+            let a0 = Angle.degrees(Double(f.start) * 15 - 90 - 7.5), a1 = Angle.degrees(Double(f.start + f.len) * 15 - 90 - 7.5)
+            var wedge = Path(); wedge.move(to: c); wedge.addArc(center: c, radius: rMax + 18, startAngle: a0, endAngle: a1, clockwise: false); wedge.closeSubpath()
+            ctx.fill(wedge, with: .radialGradient(Gradient(colors: [T.accent.opacity(0), T.accent.opacity(0.16)]), center: c, startRadius: rIn * 0.6, endRadius: rMax + 18))
+            // the track
+            ctx.stroke(Path(ellipseIn: CGRect(x: c.x - rIn, y: c.y - rIn, width: 2 * rIn, height: 2 * rIn)), with: .color(T.quiet), lineWidth: 2)
+            for h in 0..<24 {
+                let ang = (Double(h) * 15 - 90) * .pi / 180
+                let v = CGFloat(f.hours[h]) / m
+                let len = v > 0 ? 14 + (rMax - rIn - 14) * v.squareRoot() : 6
+                let dir = CGPoint(x: cos(ang), y: sin(ang))
+                let p0 = CGPoint(x: c.x + dir.x * (rIn + 12), y: c.y + dir.y * (rIn + 12))
+                let p1 = CGPoint(x: c.x + dir.x * (rIn + 12 + len), y: c.y + dir.y * (rIn + 12 + len))
+                var bar = Path(); bar.move(to: p0); bar.addLine(to: p1)
+                let on = f.inside(h)
+                if on {
+                    var g = ctx; g.addFilter(.shadow(color: T.accent.opacity(0.8), radius: 10))
+                    g.stroke(bar, with: .color(T.accent), style: StrokeStyle(lineWidth: 22, lineCap: .round))
+                } else {
+                    ctx.stroke(bar, with: .color(v > 0 ? T.accent.opacity(0.22 + 0.4 * v) : T.quiet), style: StrokeStyle(lineWidth: 18, lineCap: .round))
+                }
+            }
+            // hour marks
+            for (h, label) in [(0, "12 AM"), (6, "6 AM"), (12, "12 PM"), (18, "6 PM")] {
+                let ang = (Double(h) * 15 - 90) * .pi / 180
+                let r = rIn - 34
+                ctx.draw(Text(label).font(.system(size: 20, weight: .semibold)).foregroundColor(T.muted),
+                         at: CGPoint(x: c.x + cos(ang) * r, y: c.y + sin(ang) * r))
+            }
+            ctx.draw(Text(f.persona.emoji).font(.system(size: 52)), at: c)
+        }
+    }
+}
+
 struct Line: Shape { func path(in r: CGRect) -> Path { var p = Path(); p.move(to: CGPoint(x: r.minX, y: r.midY)); p.addLine(to: CGPoint(x: r.maxX, y: r.midY)); return p } }
 
 // MARK: - Where the card's photo and logos live (only on this Mac, readable by you only)
@@ -426,7 +506,7 @@ struct ShareSheet: View {
             ZStack {
                 Color(hex: "#ebe7df")!.opacity(0.6)
                 if let p = period {
-                    ShareCardView(p: p, o: o, streakDays: data?.streak ?? 0)
+                    ShareCardView(p: p, o: o, streakDays: data?.streak ?? 0, f: focus)
                         .scaleEffect(440.0 / 1080.0)
                         .frame(width: 440, height: 550)
                         .shadow(color: .black.opacity(0.2), radius: 18, y: 10)
@@ -456,10 +536,13 @@ struct ShareSheet: View {
         }
     }
 
+    var focus: FocusStats? { data.flatMap(FocusStats.init) }
+
     var period: Period? { data.map { a in makePeriod(a, tf: o.tf, cwdOf: { id in model.all.first { $0.id == id }?.cwd }) } }
 
     func setup() {
         let d = UserDefaults.standard
+        o.kind = d.string(forKey: "card.kind") ?? "activity"
         o.chart = d.string(forKey: "card.chart") ?? "bars"; o.tf = d.string(forKey: "activityTf") ?? "30d"
         o.headline = d.string(forKey: "card.headline") ?? "messages"; o.theme = d.string(forKey: "card.theme") ?? "midnight"
         o.avatar = d.string(forKey: "card.avatar") ?? ""; o.marker = d.string(forKey: "card.marker") ?? ""
@@ -483,7 +566,7 @@ struct ShareSheet: View {
 
     func persist() {
         let d = UserDefaults.standard
-        d.set(o.chart, forKey: "card.chart"); d.set(o.tf, forKey: "activityTf"); d.set(o.headline, forKey: "card.headline"); d.set(o.theme, forKey: "card.theme")
+        d.set(o.kind, forKey: "card.kind"); d.set(o.chart, forKey: "card.chart"); d.set(o.tf, forKey: "activityTf"); d.set(o.headline, forKey: "card.headline"); d.set(o.theme, forKey: "card.theme")
         d.set(o.avatar, forKey: "card.avatar"); d.set(o.marker, forKey: "card.marker")
         if let p = o.project { d.set(o.name, forKey: "card.p:" + p); d.set(o.by, forKey: "card.name") } else { d.set(o.name, forKey: "card.name") }
     }
@@ -530,9 +613,15 @@ struct ShareSheet: View {
                 }
             }
             ShareSection(title: "What to show") {
+                optRow("Card") { Segmented(options: [("activity", "Activity"), ("focus", "Focus hours")], value: o.kind) { o.kind = $0 } }
+                if o.kind == "focus" {
+                    Text(focus == nil ? "No prompts yet to find your focus hours." : "Your busiest 3 hours of the day, from every prompt Claude Code still keeps\(focus.map { $0.since.isEmpty ? "" : " (since \($0.since))" } ?? "").")
+                        .font(.system(size: 12.5)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+                } else {
                 optRow("Timeframe") { Segmented(options: [("30d", "30 days"), ("7d", "7 days"), ("yesterday", "Yesterday")], value: o.tf) { o.tf = $0; if $0 == "yesterday" && ["days", "streak"].contains(o.headline) { o.headline = "messages" } } }
                 optRow("Big number") {
                     Segmented(options: [("messages", "Prompts")] + (o.tf == "yesterday" ? [] : [("days", "Days")]) + [("ships", "Ships")] + (o.tf == "yesterday" ? [] : [("streak", "Streak")]), value: o.headline) { o.headline = $0 }
+                }
                 }
             }
             ShareSection(title: "Look") {
@@ -543,6 +632,7 @@ struct ShareSheet: View {
                         swatch("ivory", "Ivory", Color(hex: "#111")!, Color(hex: "#f4f2ee")!)
                     }
                 }
+                if o.kind != "focus" {
                 optRow("Chart") { Segmented(options: [("bars", "Bars"), ("line", "Line")], value: o.chart) { o.chart = $0 } }
                 optRow("Ship days") {
                     HStack(spacing: 4) {
@@ -550,9 +640,10 @@ struct ShareSheet: View {
                         ForEach(["🚀", "✨", "⭐", "🔥", "💎"], id: \.self) { e in chip(e, on: o.marker == e) { o.marker = e } }
                     }
                 }
+                }
             }
         }
-        .onChange(of: o.tf) { _ in persist() }.onChange(of: o.theme) { _ in persist() }.onChange(of: o.chart) { _ in persist() }
+        .onChange(of: o.kind) { _ in persist() }.onChange(of: o.tf) { _ in persist() }.onChange(of: o.theme) { _ in persist() }.onChange(of: o.chart) { _ in persist() }
         .onChange(of: o.headline) { _ in persist() }.onChange(of: o.marker) { _ in persist() }.onChange(of: o.avatar) { _ in persist() }
         .onChange(of: o.name) { _ in persist() }.onChange(of: o.by) { _ in persist() }
     }
@@ -631,14 +722,15 @@ struct ShareSheet: View {
 
     @MainActor func png() -> Data? {
         guard let p = period else { return nil }
-        let r = ImageRenderer(content: ShareCardView(p: p, o: o, streakDays: data?.streak ?? 0))
+        if o.kind == "focus" && focus == nil { return nil }
+        let r = ImageRenderer(content: ShareCardView(p: p, o: o, streakDays: data?.streak ?? 0, f: focus))
         r.scale = 1
         guard let cg = r.cgImage else { return nil }
         return NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
     }
     var fileName: String {
         let base = o.project != nil ? (o.name.isEmpty ? "project" : o.name).lowercased().replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression) + "-" : ""
-        return "clutch-lab-\(base)\(o.tf)-\(Activity.key(Date())).png"
+        return "clutch-lab-\(base)\(o.kind == "focus" ? "focus-hours" : o.tf)-\(Activity.key(Date())).png"
     }
     @MainActor func copyImage() -> Bool {
         guard let d = png() else { model.show("Couldn’t make the image. Try again"); return false }
@@ -668,7 +760,11 @@ struct ShareSheet: View {
         if net == "instagram" { if save() { tip = "Saved. AirDrop it to your phone, then post it on Instagram. It’s already sized for the feed." }; return }
         let ok = copyImage()
         let lead = ["30d": "My last 30 days", "7d": "My last 7 days", "yesterday": "Yesterday,"][o.tf] ?? "Lately,"
-        let caption = o.project != nil ? "What I’ve been building: \(o.name.isEmpty ? "my project" : o.name) ✨" : "\(lead) building with AI ✨"
+        var caption = o.project != nil ? "What I’ve been building: \(o.name.isEmpty ? "my project" : o.name) ✨" : "\(lead) building with AI ✨"
+        if o.kind == "focus", let f = focus {
+            caption = o.project != nil ? "When I build \(o.name.isEmpty ? "my project" : o.name): \(f.range) \(f.persona.emoji)"
+                                       : "Turns out I’m a \(f.persona.emoji) \(f.persona.short). Most focused \(f.range) building with AI ✨"
+        }
         let q = caption.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
         model.openLink(net == "x" ? "https://x.com/intent/post?text=\(q)" : "https://www.linkedin.com/feed/?shareActive=true&text=\(q)")
         // X and LinkedIn don't let apps attach images to a new post, so the image is on the clipboard to paste.

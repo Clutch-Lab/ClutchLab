@@ -298,6 +298,7 @@ final class AppModel: ObservableObject {
                 if firstLoad && total > 2 { DispatchQueue.main.async { self.loadProgress = done < total ? (done, total) : nil } }
             }
             Summaries.shared.load()
+            if firstLoad { Search.warmIndex() }   // catch the search index up once, so the first search is instant
             let everything = Search.run("").0.map(SessionItem.init)
             var res: [SessionItem] = [], info: JSON = [:]
             if !q.isEmpty { let (r, i) = Search.run(q); res = r.map(SessionItem.init); info = i }
