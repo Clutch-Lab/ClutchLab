@@ -29,6 +29,8 @@ struct CardOptions {
     var project: String?
     var by = "", projectEmoji = "", projectColor = Color.gold, projectInk = Color.white
     var logo: NSImage?
+    // supporter badge (only set when you have one)
+    var badge: License.Badge?, showBadge = true
 }
 
 /// Fine film grain: what makes flat color feel printed.
@@ -105,7 +107,7 @@ struct ShareCardView: View {
                 header(T).offset(x: 56, y: 56)
                 if o.kind == "focus", let f {
                     focusTitle(T, f).frame(width: 908, alignment: .leading).offset(x: 56, y: 214)
-                    FocusClock(f: f, T: T).frame(width: 470, height: 470).offset(x: 275, y: 400)
+                    FocusClock(f: f, T: T).frame(width: 450, height: 450).offset(x: 285, y: 434)
                     focusGlass(T, f).frame(width: 940, height: 170).offset(x: 40, y: 890)
                 } else {
                     chart(T).frame(width: 940, height: 350).offset(x: 40, y: 250)
@@ -180,7 +182,8 @@ struct ShareCardView: View {
             Spacer()
             VStack(alignment: .trailing, spacing: 18) {
                 Text(o.kind == "focus" ? (f.map { $0.since.isEmpty ? "" : "Since \($0.since)" } ?? "") : p.date).font(.system(size: 30, weight: .medium)).foregroundColor(T.muted)
-                AppMark(size: 48)
+                // Your supporter badge takes the app mark's spot (the footer already says Clutch Lab).
+                if o.showBadge, let b = o.badge { SupporterBadge(badge: b, scale: 1.57) } else { AppMark(size: 48) }
             }
         }
         .frame(width: 908)
@@ -358,44 +361,38 @@ extension ShareCardView {
     }
 }
 
-/// A 24-hour clock: one bar per hour, longer and brighter the more you prompted; the focus window glows.
+/// A 24-hour clock: one bar per hour on a full-length track (fuller = more prompts); the focus hours are bright.
 struct FocusClock: View {
     let f: FocusStats, T: CardTheme
     var body: some View {
         Canvas { ctx, size in
             let c = CGPoint(x: size.width / 2, y: size.height / 2)
-            let rIn: CGFloat = size.width * 0.27, rMax: CGFloat = size.width * 0.44
+            let rIn: CGFloat = size.width * 0.23, rMax: CGFloat = size.width * 0.47
+            let r0 = rIn + 14
             let m = CGFloat(max(1, f.hours.max() ?? 1))
-            // the window behind its bars
-            let a0 = Angle.degrees(Double(f.start) * 15 - 90 - 7.5), a1 = Angle.degrees(Double(f.start + f.len) * 15 - 90 - 7.5)
-            var wedge = Path(); wedge.move(to: c); wedge.addArc(center: c, radius: rMax + 18, startAngle: a0, endAngle: a1, clockwise: false); wedge.closeSubpath()
-            ctx.fill(wedge, with: .radialGradient(Gradient(colors: [T.accent.opacity(0), T.accent.opacity(0.16)]), center: c, startRadius: rIn * 0.6, endRadius: rMax + 18))
-            // the track
+            let rad: (Double) -> Double = { ($0 * 15 - 90) * .pi / 180 }
+            // the dial
             ctx.stroke(Path(ellipseIn: CGRect(x: c.x - rIn, y: c.y - rIn, width: 2 * rIn, height: 2 * rIn)), with: .color(T.quiet), lineWidth: 2)
+            // every hour gets a full-length track, so the clock keeps a clean round edge; the fill shows how busy it was
+            let line = StrokeStyle(lineWidth: 13, lineCap: .round)
             for h in 0..<24 {
-                let ang = (Double(h) * 15 - 90) * .pi / 180
+                let ang = rad(Double(h)), dir = CGPoint(x: cos(ang), y: sin(ang))
+                let at: (CGFloat) -> CGPoint = { CGPoint(x: c.x + dir.x * $0, y: c.y + dir.y * $0) }
                 let v = CGFloat(f.hours[h]) / m
-                let len = v > 0 ? 14 + (rMax - rIn - 14) * v.squareRoot() : 6
-                let dir = CGPoint(x: cos(ang), y: sin(ang))
-                let p0 = CGPoint(x: c.x + dir.x * (rIn + 12), y: c.y + dir.y * (rIn + 12))
-                let p1 = CGPoint(x: c.x + dir.x * (rIn + 12 + len), y: c.y + dir.y * (rIn + 12 + len))
-                var bar = Path(); bar.move(to: p0); bar.addLine(to: p1)
                 let on = f.inside(h)
-                if on {
-                    var g = ctx; g.addFilter(.shadow(color: T.accent.opacity(0.8), radius: 10))
-                    g.stroke(bar, with: .color(T.accent), style: StrokeStyle(lineWidth: 22, lineCap: .round))
-                } else {
-                    ctx.stroke(bar, with: .color(v > 0 ? T.accent.opacity(0.22 + 0.4 * v) : T.quiet), style: StrokeStyle(lineWidth: 18, lineCap: .round))
-                }
+                var track = Path(); track.move(to: at(r0)); track.addLine(to: at(rMax))
+                ctx.stroke(track, with: .color(on ? T.accent.opacity(0.22) : T.quiet.opacity(0.7)), style: line)
+                guard v > 0 else { continue }
+                var bar = Path(); bar.move(to: at(r0)); bar.addLine(to: at(r0 + max(4, (rMax - r0) * v)))
+                ctx.stroke(bar, with: .color(on ? T.accent : T.accent.opacity(0.42)), style: line)
             }
-            // hour marks
+            // hour marks inside the dial
             for (h, label) in [(0, "12 AM"), (6, "6 AM"), (12, "12 PM"), (18, "6 PM")] {
-                let ang = (Double(h) * 15 - 90) * .pi / 180
-                let r = rIn - 34
-                ctx.draw(Text(label).font(.system(size: 20, weight: .semibold)).foregroundColor(T.muted),
+                let ang = rad(Double(h)), r = rIn - 34
+                ctx.draw(Text(label).font(.system(size: 19, weight: .semibold)).foregroundColor(f.inside(h) ? T.accent : T.muted),
                          at: CGPoint(x: c.x + cos(ang) * r, y: c.y + sin(ang) * r))
             }
-            ctx.draw(Text(f.persona.emoji).font(.system(size: 52)), at: c)
+            ctx.draw(Text(f.persona.emoji).font(.system(size: 50)), at: c)
         }
     }
 }
@@ -547,6 +544,8 @@ struct ShareSheet: View {
         o.headline = d.string(forKey: "card.headline") ?? "messages"; o.theme = d.string(forKey: "card.theme") ?? "midnight"
         o.avatar = d.string(forKey: "card.avatar") ?? ""; o.marker = d.string(forKey: "card.marker") ?? ""
         o.photo = model.photo
+        o.badge = License.shared.isSupporter ? License.shared.badge : nil
+        o.showBadge = d.object(forKey: "card.badge") as? Bool ?? true
         let me = d.string(forKey: "card.name") ?? ""
         if let p = currentProject {
             let i = model.icon(for: p, name: Names.project(p))
@@ -567,7 +566,7 @@ struct ShareSheet: View {
     func persist() {
         let d = UserDefaults.standard
         d.set(o.kind, forKey: "card.kind"); d.set(o.chart, forKey: "card.chart"); d.set(o.tf, forKey: "activityTf"); d.set(o.headline, forKey: "card.headline"); d.set(o.theme, forKey: "card.theme")
-        d.set(o.avatar, forKey: "card.avatar"); d.set(o.marker, forKey: "card.marker")
+        d.set(o.avatar, forKey: "card.avatar"); d.set(o.marker, forKey: "card.marker"); d.set(o.showBadge, forKey: "card.badge")
         if let p = o.project { d.set(o.name, forKey: "card.p:" + p); d.set(o.by, forKey: "card.name") } else { d.set(o.name, forKey: "card.name") }
     }
 
@@ -604,6 +603,14 @@ struct ShareSheet: View {
                 }
                 field(currentProject != nil ? "Name on the card" : "Name or handle", text: $o.name, placeholder: "e.g. Keisha", limit: 22)
                 if currentProject != nil { field("Made by (optional)", text: $o.by, placeholder: "e.g. Keisha", limit: 20) }
+                if let b = o.badge {
+                    HStack(spacing: 10) {
+                        Toggle("", isOn: $o.showBadge).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                        Text("Show my badge").font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.muted)
+                        SupporterBadge(badge: b, small: true).opacity(o.showBadge ? 1 : 0.4)
+                        Spacer(minLength: 0)
+                    }
+                }
                 if currentProject == nil && o.photo == nil {
                     Flow(spacing: 6, lineSpacing: 6) {
                         Text("No photo? Use").font(.system(size: 12)).foregroundColor(T.muted).frame(height: 28)
@@ -645,7 +652,7 @@ struct ShareSheet: View {
         }
         .onChange(of: o.kind) { _ in persist() }.onChange(of: o.tf) { _ in persist() }.onChange(of: o.theme) { _ in persist() }.onChange(of: o.chart) { _ in persist() }
         .onChange(of: o.headline) { _ in persist() }.onChange(of: o.marker) { _ in persist() }.onChange(of: o.avatar) { _ in persist() }
-        .onChange(of: o.name) { _ in persist() }.onChange(of: o.by) { _ in persist() }
+        .onChange(of: o.name) { _ in persist() }.onChange(of: o.by) { _ in persist() }.onChange(of: o.showBadge) { _ in persist() }
     }
 
     var footer: some View {

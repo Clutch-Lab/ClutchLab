@@ -54,7 +54,7 @@ enum Terminal {
          "return \"notfound\"", "end tell", "end run"]
     }
     static let openWindow = ["on run argv", tell, "activate", "set t to do script \"\"",
-                             "try", "set custom title of t to (item 1 of argv)", "end try", "return tty of t", "end tell", "end run"]
+                             "if (item 1 of argv) is not \"\" then", "try", "set custom title of t to (item 1 of argv)", "end try", "end if", "return tty of t", "end tell", "end run"]
     static let readTab = forTab(["return (contents of tab i of w) as text"])
     static let typeInTab = forTab(["do script (item 2 of argv) in t", "return \"ok\""])
     static let focusTab = forTab(["set miniaturized of w to false", "set selected of t to true", "set index of w to 1",
@@ -62,6 +62,8 @@ enum Terminal {
                                   "activate", "return \"ok\""])
     static let closeWindow = forTab(["if (count of tabs of w) > 1 then return \"tabs\"", "if busy of t then return \"busy\"", "close w", "return \"ok\""])
     static let historyTab = forTab(["return (history of t) as text"])
+    static let raiseTab = forTab(["set selected of t to true", "set index of w to 1", "return \"ok\""])
+    static let titleTab = forTab(["set custom title of t to (item 2 of argv)", "return \"ok\""])
     static let listWindows = ["on run argv", tell, "set out to \"\"", "set RS to (ASCII character 30)", "set US to (ASCII character 31)",
                               "set ids to id of every window", "set mins to miniaturized of every window", "set L to tty of every tab of every window",
                               "repeat with j from 1 to count of ids", "set ts to \"\"",
@@ -319,6 +321,9 @@ final class Live {
     @discardableResult
     func findHomes(force: Bool = false) -> [String: String] {
         homesLock.lock(); defer { homesLock.unlock() }
+        #if CLUTCH_DEV
+        if testFrozen { return LiveState.shared.homes }
+        #endif
         if !force && now() - homesAt < 20 { return LiveState.shared.homes }
         var raw = ""
         if Terminal.isRunning {
@@ -424,7 +429,8 @@ final class Live {
     }
     #if CLUTCH_DEV
     /// Screenshot tests only: pretend these windows came back after a restart.
-    func testTabs(_ t: [HomeTab]) { lock.lock(); tabs = t; lock.unlock(); homesChecked = true }
+    var testFrozen = false   // snapshot tool: keep the pretend windows, don't re-read Terminal
+    func testTabs(_ t: [HomeTab]) { lock.lock(); tabs = t; lock.unlock(); homesChecked = true; testFrozen = true }
     #endif
     var leftAlone: Set<String> { Set((Store.shared.settings["leftAlone"] as? [String]) ?? []) }
     func restorable() -> [HomeTab] {
@@ -544,9 +550,10 @@ final class Live {
         let ttl = title(sid)
         var notices: [String] = [], whereTo = "new", tty = given ?? ""
         if given == nil {
-            if let home = knownHome(sid), (try? Terminal.osa(Terminal.focusTab, [home, ttl])) == "ok" { tty = home; whereTo = "home" }
-            else { tty = try Terminal.osa(Terminal.openWindow, [ttl]) }
-            front()
+            // Your session name goes on the tab only if you said yes (asked the first time you rename a session).
+            if let home = knownHome(sid), (try? Terminal.osa(Terminal.focusTab, nameTabs ? [home, ttl] : [home])) == "ok" { tty = home; whereTo = "home" }
+            else { tty = try Terminal.osa(Terminal.openWindow, [nameTabs ? ttl : ""]) }
+            front(tty)
         } else if knownHome(sid) == given { whereTo = "home" }
         guard Terminal.ttyRe.test(tty) else { throw ClutchError("Couldn't find the new Terminal window.") }
         if let answer { setPending(tty, nil); try Terminal.osa(Terminal.typeInTab, [tty, answer]) }
@@ -589,11 +596,19 @@ final class Live {
         return homesChecked ? nil : findHomes()[sid]
     }
 
+    /// Show your names on Terminal tabs? nil = not asked yet. Claude may replace the label while it runs.
+    var nameTabs: Bool { (Store.shared.settings["tabNames"] as? Bool) == true }
+    /// Put a session's name on its tab, if it has one open (live, or its reopened window). Only the label changes.
+    func labelTab(_ sid: String, _ name: String) {
+        guard let t = (Running.shared.sessions()[sid]?["tty"] as? String) ?? LiveState.shared.homes[sid], Terminal.ttyRe.test(t) else { return }
+        _ = try? Terminal.osa(Terminal.titleTab, [t, name])
+    }
+
     /// "Show window": bring a session's old (reopened) window forward without starting anything in it.
     func showHome(_ sid: String) throws {
         guard let t = knownHome(sid) else { throw ClutchError("Its old window isn’t open anymore. Use Open & continue to pick it up in a new one.") }
         if try Terminal.osa(Terminal.focusTab, [t]) != "ok" { throw ClutchError("Its old window isn’t open anymore. Use Open & continue to pick it up in a new one.") }
-        front()
+        front(t)
     }
 
     /// "Go to window": bring a live session's Terminal tab to the front.
@@ -604,7 +619,7 @@ final class Live {
         if whereRun == "desktop" { throw ClutchError("This session is running in the Claude Desktop app. Switch to it there.") }
         guard let t = tty else { throw ClutchError("That session isn't running anymore.") }
         if try Terminal.osa(Terminal.focusTab, [t]) != "ok" { throw ClutchError("It's running, but not in a Terminal tab (maybe iTerm, VS Code or another app).") }
-        front()
+        front(t)
     }
 
     /// Answer a startup question from inside Clutch Lab (Needs attention).
@@ -654,13 +669,17 @@ final class Live {
     func restorePlan(fresh: Bool = true) -> [PlanRow] {
         if fresh || !homesChecked { findHomes(force: true) }
         let alone = leftAlone, att = LiveState.shared.attention
-        let order = ["sure": 0, "folder": 1]
+        // Newest last message first; windows with no matched session go last; left-alone windows at the very end.
+        let last: (String?) -> String = { $0.flatMap { Index.shared[$0]?.meta["updated"] as? String } ?? "" }
         return homeTabs.filter { $0.claude || $0.sid != nil }.map { t in
             let a = t.sid.flatMap { att[$0] }
             let q = a != nil && (a?["tty"] as? String) == t.tty
             return PlanRow(tty: t.tty, window: t.window, folder: t.folder, how: t.how, restoredAt: t.restoredAt, sid: t.sid, leftAlone: alone.contains(t.key),
                            candidates: t.candidates.filter { Index.shared[$0] != nil }, question: q, questionAuto: q && (a?["remembered"] as? Bool) == true)
-        }.sorted { ($0.leftAlone ? 1 : 0, order[$0.how ?? ""] ?? 2) < ($1.leftAlone ? 1 : 0, order[$1.how ?? ""] ?? 2) }
+        }.sorted { a, b in
+            if a.leftAlone != b.leftAlone { return !a.leftAlone }
+            return last(a.sid) > last(b.sid)
+        }
     }
 
     /// Restore windows, one after another. Checks every window in one quick read (no full re-scan), then reports
@@ -706,14 +725,14 @@ final class Live {
     func showTab(_ tty: String) throws {
         guard Terminal.ttyRe.test(tty), homeTabs.contains(where: { $0.tty == tty }) else { throw ClutchError("That window isn't open anymore.") }
         if try Terminal.osa(Terminal.focusTab, [tty]) != "ok" { throw ClutchError("That window isn't open anymore.") }
-        front()
+        front(tty)
     }
 
     /// Bring any Terminal tab to the front by its tty (e.g. a window that was just restored).
     func bringForward(tty: String) throws {
         guard Terminal.ttyRe.test(tty) else { throw ClutchError("That window isn’t open anymore.") }
         try Terminal.osa(Terminal.bringTabs, [tty])
-        front()
+        front(tty)
     }
 
     /// Close a reopened window the person doesn't need. A copy of its text is kept first (last 30).
@@ -784,15 +803,16 @@ final class Live {
     struct FocusResult { var count = 0; var hidden = 0 }
 
     /// Focus: bring these sessions' windows forward right away, then minimize every other window in the
-    /// background (you're already looking at your session while the rest slide away). Adds to what's in focus.
-    func focus(_ sids: [String]) throws -> FocusResult {
+    /// background (you're already looking at your session while the rest slide away). Replaces what's in focus, unless adding.
+    func focus(_ sids: [String], add: Bool = false) throws -> FocusResult {
         let ttys = sids.compactMap { sessionTty($0) }
         if ttys.isEmpty { throw ClutchError("That session isn’t open in a Terminal window right now.") }
         try Terminal.osa(Terminal.bringTabs, ttys)
-        front()
+        front(ttys.first)
         var m = LiveState.shared.minimized; m.subtract(ttys); LiveState.shared.minimized = m
         focusLock.lock()
-        var set = focusSessions; for id in sids where !set.contains(id) { set.append(id) }
+        // Focus means "only this": it replaces what was in focus. Adding (⌥-click) keeps the rest.
+        var set = add ? focusSessions : []; for id in sids where !set.contains(id) { set.append(id) }
         saveFocus(set, focusMinimized)
         focusLock.unlock()
         DispatchQueue.global(qos: .userInitiated).async { self.minimizeOthers() }
@@ -865,7 +885,15 @@ final class Live {
 
     /// Set by the app: hand the front of the screen to Terminal (macOS ignores Terminal asking for it itself).
     var onFront: (() -> Void)?
-    func front() { onFront?() }
+    /// Hand the screen to Terminal. When Terminal becomes the active app, macOS brings forward the window you
+    /// last typed in, which can land on top of the one we just raised; so raise ours once more right after.
+    func front(_ tty: String? = nil) {
+        onFront?()
+        guard let tty, Terminal.ttyRe.test(tty) else { return }
+        for delay in [0.25, 0.6] {
+            DispatchQueue.global().asyncAfter(deadline: .now() + delay) { _ = try? Terminal.osa(Terminal.raiseTab, [tty]) }
+        }
+    }
 
     // MARK: background workers
 
@@ -1032,7 +1060,8 @@ enum Activity {
         var days: [String: ActivityDay] = [:], hours = Array(repeating: 0, count: 24), weekdays = Array(repeating: 0, count: 7)
         var hT = Array(repeating: 0, count: 24), hY = Array(repeating: 0, count: 24)
         var projectDays: [String: [String: Int]] = [:]
-        for s in Index.shared.all where inScope(s.cwd) {
+        // Automated runs (a schedule or script) aren't you working: they stay out of your stats and cards.
+        for s in Index.shared.all where inScope(s.cwd) && (s.meta["source"] as? String) != "auto" {
             let src = (s.meta["source"] as? String) == "desktop" ? "desktop" : "terminal"
             for m in s.messages where (m["role"] as? String) == "user" {
                 guard let dt = Search.date(m["ts"]) else { continue }

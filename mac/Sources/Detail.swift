@@ -45,8 +45,8 @@ struct Board: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
         // Needs you first, then newest to oldest by the time shown on each row.
-        let rows = model.all.filter { $0.running || $0.attention != nil }.sorted {
-            let a = $0.attention != nil, b = $1.attention != nil
+        let rows = model.all.filter { $0.running || $0.needsYou }.sorted {
+            let a = $0.needsYou, b = $1.needsYou
             return a != b ? a : BoardRow.lastActive($0) > BoardRow.lastActive($1)
         }
         VStack(alignment: .leading, spacing: 0) {
@@ -108,7 +108,7 @@ struct BoardRow: View {
     static func lastActive(_ s: SessionItem) -> Date { [s.updated, s.liveSince].compactMap { $0 }.max() ?? .distantPast }
     var status: (String, Color) {
         let grey = Color(hex: "#8e8e93")!
-        if s.attention != nil { return ("NEEDS YOU", Color(hex: "#ff6b57")!) }
+        if s.needsYou { return ("NEEDS YOU", Color(hex: "#ff6b57")!) }
         if s.working { return (s.workVerb.uppercased(), .gold) }
         // Otherwise just when it was last active ("3d ago"): more useful than READY on every row.
         return (relative(BoardRow.lastActive(s)).uppercased(), s.minimized ? grey : Color(hex: "#d8d8d8")!)
@@ -137,7 +137,7 @@ struct BoardRow: View {
             } else {
                 Text(st).font(.mono(12, .bold)).kerning(1).foregroundColor(color).lineLimit(1)
             }
-            if s.canFocus || s.attention?.tty != nil {
+            if s.canFocus || (s.needsYou && s.attention?.tty != nil) {
                 // Jump straight to its Terminal window.
                 Button { model.focusWindow(s.id) } label: {
                     Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .bold))
@@ -153,7 +153,7 @@ struct BoardRow: View {
         .overlay(alignment: .leading) { if focused { Rectangle().fill(Color.gold).frame(width: 3) } }   // in focus: a quiet gold edge
         .overlay(Rectangle().fill(Color.white.opacity(0.05)).frame(height: 1), alignment: .top)
         .contentShape(Rectangle())
-        .onTapGesture { if s.canFocus || s.attention?.tty != nil { model.focusWindow(s.id) } else { model.selection = s.id } }
+        .onTapGesture { if s.canFocus || (s.needsYou && s.attention?.tty != nil) { model.focusWindow(s.id) } else { model.selection = s.id } }
         .onHover { hover = $0 }
         .help(s.canFocus ? "Go to its window" : "Show details")
     }
@@ -223,7 +223,7 @@ struct AttentionPanel: View {
     let s: SessionItem, a: Attention
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(a.kind == "shell" ? "Your Terminal is asking \(a.label ?? "a question")" : "Claude is waiting for you").font(.system(size: 14.5, weight: .bold)).foregroundColor(T.attn)
+            Text(s.shellAtHome ? "Your Terminal is asking \(a.label ?? "a question"). Answer here and the session comes back" : a.kind == "shell" ? "Your Terminal is asking \(a.label ?? "a question")" : "Claude is waiting for you").font(.system(size: 14.5, weight: .bold)).foregroundColor(T.attn)
             Text(a.text).font(.mono(12.5)).padding(10).frame(maxWidth: .infinity, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 10).fill(T.panel))
             if a.kind == "shell" {

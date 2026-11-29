@@ -101,6 +101,15 @@ struct SettingsSheet: View {
                     }
                 }.toggleStyle(.checkbox)
             }
+            SetSection(title: "Terminal tab names") {
+                Toggle(isOn: Binding(get: { (model.settings["tabNames"] as? Bool) == true },
+                                     set: { model.setSetting("tabNames", $0, toast: $0 ? "Tabs will show your session names" : "Clutch Lab won’t change tab names") })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Show my session names on their Terminal tabs").font(.system(size: 13, weight: .semibold))
+                        Text("When you rename a session, or Clutch Lab opens or restores one, its tab shows the name you gave it. Only the tab’s label changes; nothing in the session. Claude may replace it with its own title while it runs.").font(.system(size: 12)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                }.toggleStyle(.checkbox)
+            }
             SetSection(title: "Catch me up") {
                 Toggle(isOn: Binding(get: { (model.settings["catchMeUp"] as? Bool) ?? true },
                                      set: { model.setSetting("catchMeUp", $0, toast: $0 ? "Catch me up is on" : "Catch me up is off") })) {
@@ -129,6 +138,13 @@ struct SettingsSheet: View {
                 } label: { Text("Make zsh’s “insecure directories” question go away for good").font(.system(size: 12.5)).foregroundColor(T.muted) }
             }
             SetSection(title: "Windows from your restart", text: "Terminal windows macOS reopened after a restart. Restore them, leave them alone, or close the ones you don’t need.") {
+                Toggle(isOn: $model.autoRestore) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Restore them automatically").font(.system(size: 13, weight: .semibold))
+                        Text("As soon as Clutch Lab finds them, every window matched by its conversation picks its session back up. Guesses and windows you left alone still wait for you. Remembered Terminal answers are used; anything else pauses just that window.")
+                            .font(.system(size: 12)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                }.toggleStyle(.switch)
                 Quick(label: "Review windows") { model.openRestore(scope: nil) }
             }
             SetSection(title: "Recently closed", text: "When Clutch Lab closes a window for you, it keeps a copy of the window’s text here (last 30, only on this Mac).") {
@@ -183,6 +199,7 @@ final class RestoreTally {
 
 struct RestoreSheet: View {
     @State private var renaming: String?   // the window whose session is being renamed
+    @State private var choosing: String?   // the window whose session picker is open
     @State private var draft = ""
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -213,8 +230,8 @@ struct RestoreSheet: View {
     }
     var shownPlan: [Live.PlanRow]? { plan.map { $0.filter { inScope($0) } } }
     var body: some View {
-        Modal(title: "Restore after your computer restarted",
-              intro: "When your Mac restarted, it reopened these Terminal windows with their old text, but Claude isn’t running in them. Restoring picks each session back up in that same window, in the right folder, with the full conversation. Not sure? Use Show window to peek first, or restore one at a time.", width: 640) {
+        Modal(title: "Pick up where you left off",
+              intro: "Your Mac reopened these Terminal windows after the restart, but Claude isn’t running in them yet. Restore brings each conversation back in its own window, exactly where it was.", width: 640) {
             if model.restoreScope != nil, let all = plan {
                 HStack(spacing: 8) {
                     Segmented(options: [("project", "\(scopeName) (\(all.filter { inScope($0, model.restoreScope) }.count))"), ("all", "All windows (\(all.count))")],
@@ -228,19 +245,21 @@ struct RestoreSheet: View {
             }
             if let plan = shownPlan {
                 if plan.isEmpty { Text(scope != nil ? "None of \(scopeName)’s windows are waiting. Switch to All windows to see the rest." : "No old Claude windows found. Everything is either live or closed.").foregroundColor(T.muted).padding(.vertical, 12) }
-                ForEach(Array(plan.enumerated()), id: \.element.id) { i, r in
-                    if r.leftAlone && !plan.prefix(i).contains(where: \.leftAlone) {
-                        Text("LEFT ALONE · NOT COUNTED IN THE BANNER").font(.system(size: 11, weight: .bold)).kerning(1.2).foregroundColor(T.muted).padding(.top, 6)
+                VStack(alignment: .leading, spacing: 8) {
+                    if !plan.isEmpty { listHead(plan) }
+                    ForEach(Array(plan.enumerated()), id: \.element.id) { i, r in
+                        if r.leftAlone && !plan.prefix(i).contains(where: \.leftAlone) {
+                            Text("Windows you left as they are").font(.system(size: 12, weight: .semibold)).foregroundColor(T.muted).padding(.top, 10)
+                        }
+                        row(r)
                     }
-                    row(r)
                 }
                 if let e = restoreError { Text(e).font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.attn).fixedSize(horizontal: false, vertical: true) }
-                Text("Remembered startup answers: \(((model.settings["answerRules"] as? [JSON]) ?? []).count)").font(.system(size: 12)).foregroundColor(T.muted)
             } else {
                 HStack { ProgressView(); Text("Looking at your Terminal windows…").foregroundColor(T.muted) }.padding(.vertical, 20)
             }
         } footer: {
-            Text("\(live) session\(live == 1 ? " is" : "s are") already live and won’t be touched.").font(.system(size: 12)).foregroundColor(T.muted)
+            Text(live == 0 ? "Sessions already running aren’t affected." : "\(live) running session\(live == 1 ? "" : "s") won’t be touched.").font(.system(size: 12)).foregroundColor(T.muted)
             Spacer()
             PrimaryButton(label: "Done", primary: false) { done() }
             PrimaryButton(label: goLabel, disabled: chosen.isEmpty || duplicate) { restoreAll() }.keyboardShortcut(.defaultAction)
@@ -248,6 +267,23 @@ struct RestoreSheet: View {
         .onAppear(perform: load)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in recheck() }
         .onReceive(ticker) { _ in recheck() }
+    }
+
+    /// "7 windows · 7 selected" with a select-all / none switch.
+    func listHead(_ plan: [Live.PlanRow]) -> some View {
+        let open = plan.filter { !gone.contains($0.tty) && sent[$0.tty] == nil }
+        let back = plan.filter { sent[$0.tty] != nil }.count
+        let allOn = !open.isEmpty && open.allSatisfy { !(picks[$0.tty] ?? "").isEmpty }
+        return HStack {
+            Text(open.isEmpty ? "All done" : "\(chosen.count) of \(open.count) selected" + (back > 0 ? " · \(back) back" : ""))
+                .font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.muted)
+            Spacer()
+            if !open.isEmpty {
+                Button(allOn ? "Select none" : "Select all") {
+                    for r in open { if allOn { picks[r.tty] = "" } else if (picks[r.tty] ?? "").isEmpty, let id = r.sid ?? r.candidates.first { picks[r.tty] = id } }
+                }.buttonStyle(.plain).font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.text)
+            }
+        }
     }
 
     var chosen: [(tty: String, sid: String)] { (shownPlan ?? []).filter { !gone.contains($0.tty) }.filter { sent[$0.tty] == nil }.compactMap { r in (picks[r.tty]).flatMap(nonEmpty).map { (r.tty, $0) } } }
@@ -286,97 +322,120 @@ struct RestoreSheet: View {
     @ViewBuilder func liveRow(_ r: Live.PlanRow) -> some View {
         let pick = picks[r.tty] ?? ""
         let done = sent[r.tty]
-        VStack(alignment: .leading, spacing: 8) {
-            // Lead with your name for the session (display name if you gave one); Terminal's own window title is only a hint.
-            let named = pick.isEmpty ? nil : title(pick)
-            let win = r.window.isEmpty ? "Terminal window" : r.window
-            HStack(spacing: 12) {
-                Text("🪟 \(named ?? win)").font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
-                    .help(named != nil && named != win ? "Terminal calls this window “\(win)”" : "")
-                if let f = r.folder { Text("📁 \(f == "~" ? "Home folder" : f)").font(.system(size: 12.5)).foregroundColor(T.muted) }
-                if let at = r.restoredAt { Text("↻ Reopened after restart · \(at)").font(.system(size: 12)).foregroundColor(T.muted).lineLimit(1).help("macOS reopened this window when your computer restarted") }
-            }
-            HStack(spacing: 6) {
-            Picker("", selection: Binding(get: { pick }, set: { v in
-                picks[r.tty] = v
-                if !v.isEmpty && r.leftAlone { Live.shared.setLeftAlone([r.tty], undo: true) }
-            })) {
-                Text("Don’t restore this window").tag("")
-                if !r.candidates.isEmpty {
-                    Section("Sessions from \(r.folder ?? "this folder")") { ForEach(r.candidates, id: \.self) { c in Text(title(c)).tag(c) } }
-                }
-                Section(r.candidates.isEmpty ? "Your sessions" : "Other sessions") {
-                    ForEach(model.all.filter { !$0.running && !r.candidates.contains($0.id) }.sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }) { s in
-                        Text("\(s.title) · \(s.project)").tag(s.id)
+        let s = pick.isEmpty ? nil : model.all.first { $0.id == pick }
+        let win = r.window.isEmpty ? "Terminal window" : r.window
+        let unsure = r.how != "sure"
+        let busy = working.contains(r.tty)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                // Left: one clear state. Checkbox = included in Restore; spinner while restoring; green check once back.
+                Group {
+                    if done != nil { Image(systemName: "checkmark.circle.fill").foregroundColor(T.live) }
+                    else if busy { ProgressView().controlSize(.small).scaleEffect(0.8) }
+                    else {
+                        Button { toggle(r) } label: {
+                            Image(systemName: pick.isEmpty ? "circle" : "checkmark.circle.fill")
+                                .foregroundColor(pick.isEmpty ? T.lineStrong : T.accent)
+                        }.buttonStyle(.plain).help(pick.isEmpty ? "Include this window" : "Leave this window as it is")
                     }
                 }
-            }
-            .labelsHidden().disabled(done != nil)
-                if !pick.isEmpty {
-                    IconButton(icon: "pencil", help: "Rename this session") { draft = title(pick); renaming = r.tty }
+                .font(.system(size: 19)).frame(width: 22)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(s?.title ?? win).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                        .foregroundColor(pick.isEmpty && done == nil ? T.muted : T.text)
+                        .help(s != nil && s?.title != win ? "Terminal calls this window “\(win)”" : "")
+                    Text(subtitle(r, s, done: done)).font(.system(size: 12)).foregroundColor(T.muted).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if done != nil {
+                    Quick(label: "Go to window", icon: "arrow.up.right") { act(r) { try Live.shared.bringForward(tty: r.tty) } }
+                } else {
+                    IconButton(icon: "eye", help: "Peek at this window in Terminal") { act(r) { try Live.shared.showTab(r.tty) } }
+                    Menu {
+                        Button(pick.isEmpty ? "Restore this one now" : "Restore just this one now") { restoreOne(r) }.disabled(pick.isEmpty || busy)
+                        Button("Choose a different session…") { choosing = choosing == r.tty ? nil : r.tty }
+                        if !pick.isEmpty { Button("Rename session…") { draft = title(pick); renaming = r.tty } }
+                        Divider()
+                        Button("Close this Terminal window…") { confirmClose = r.tty }
+                    } label: { Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold)).foregroundColor(T.muted).frame(width: 22, height: 22) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("More")
                 }
             }
+            // Only ask for a decision when there's a real one to make.
+            if done == nil && (choosing == r.tty || (unsure && !r.leftAlone)) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if unsure && choosing != r.tty {
+                        Label(r.how == "folder" ? "Best guess from its folder. Check it’s the right session." : "Couldn’t tell which session this was. Pick one, or leave it.",
+                              systemImage: "questionmark.circle").font(.system(size: 12)).foregroundColor(T.goldText)
+                    }
+                    picker(r, pick)
+                }.padding(.leading, 34)
+            }
             if renaming == r.tty, !pick.isEmpty {
-                // Rename right here, before or after restoring (display name only, same as renaming on its card).
                 HStack(spacing: 6) {
                     TextField("Session name", text: $draft).textFieldStyle(.roundedBorder)
                         .onSubmit { model.rename(pick, to: draft); renaming = nil }
                     Quick(label: "Save", style: .go) { model.rename(pick, to: draft); renaming = nil }
                     Quick(label: "Cancel") { renaming = nil }
-                }
+                }.padding(.leading, 34)
             }
-            if let n = notes[r.tty] { Text(n).font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.attn).fixedSize(horizontal: false, vertical: true) }
-            if let done {
-                Text(done).font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.live)
-                // Where to find it now: its window, or its place in Clutch Lab.
-                if let sid = picks[r.tty].flatMap(nonEmpty) {
-                    HStack(spacing: 6) {
-                        Quick(label: "Go to window", icon: "arrow.up.right", style: .go) { act(r) { try Live.shared.bringForward(tty: r.tty) } }
-                        Quick(label: "Show in Clutch Lab", icon: "sidebar.left") {
-                            let cwd = model.all.first { $0.id == sid }?.cwd ?? Index.shared[sid]?.cwd ?? ""
-                            dismiss()
-                            model.query = ""
-                            if !cwd.isEmpty { model.sidebar = .project(cwd) }
-                            model.selection = sid
-                        }
-                    }
-                }
+            if let n = notes[r.tty] {
+                Text(n).font(.system(size: 12)).foregroundColor(T.attn).fixedSize(horizontal: false, vertical: true).padding(.leading, 34)
             }
-            else {
-                Text(pick.isEmpty ? "Won’t be restored. You can still close it, or pick a session above" : "Will restore when you click Restore below")
-                    .font(.system(size: 12)).foregroundColor(pick.isEmpty ? T.muted : T.live)
-                HStack(spacing: 6) {
-                    switch r.how {
-                    case "sure": Badge(kind: .live, text: "Matched by its conversation")
-                    case "folder": Badge(kind: .home, text: "Best guess from its folder")
-                    default: Badge(kind: .url, text: "Couldn’t tell. Pick one, or leave it")
+            if confirmClose == r.tty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Close this Terminal window?").font(.system(size: 13, weight: .semibold))
+                    Text("Claude isn’t running in it, so nothing stops. Clutch Lab keeps a copy of its text in Settings → Recently closed." + (r.sid != nil ? " The session stays in your list." : ""))
+                        .font(.system(size: 12)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Quick(label: "Keep it") { confirmClose = nil }
+                        Quick(label: "Close window", style: .attn) { close(r) }
                     }
-                    if r.question { Badge(kind: .attn, text: r.questionAuto ? "Remembered answer will be used" : "Startup question waiting") }
                 }
-                if confirmClose == r.tty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Close this Terminal window?").font(.system(size: 13, weight: .bold))
-                        Text("Claude isn’t running in it, so nothing is stopped. Clutch Lab keeps a copy of everything in the window (Settings → Recently closed) in case you need it." + (r.sid != nil ? " Its session stays in your list, so you can pick it back up anytime." : " Anything you typed but never sent to Claude is only in that copy."))
-                            .font(.system(size: 12)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true)
-                        HStack {
-                            Quick(label: "Keep it") { confirmClose = nil }
-                            Quick(label: "Close window", style: .attn) { close(r) }
-                        }
-                    }
-                    .padding(10).background(RoundedRectangle(cornerRadius: 10).fill(T.attn.opacity(0.06)))
-                } else {
-                    HStack(spacing: 6) {
-                        Quick(label: "Show window", icon: "arrow.up.right") { act(r) { try Live.shared.showTab(r.tty) } }
-                        Quick(label: working.contains(r.tty) ? "Restoring…" : "Restore this one", icon: "play.fill") { restoreOne(r) }
-                        Quick(label: "Close window", icon: "xmark", help: "Close this Terminal window. Clutch Lab keeps a copy of its text.") { confirmClose = r.tty }
-                    }
+                .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10).fill(T.attn.opacity(0.06))).padding(.leading, 34)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(T.panel2))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(T.line, lineWidth: 1))
+    }
+
+    /// One quiet line: where it's from and when you last talked, or what happened.
+    func subtitle(_ r: Live.PlanRow, _ s: SessionItem?, done: String?) -> String {
+        if done != nil { return "Back in its window" }
+        if working.contains(r.tty) { return "Restoring…" }
+        if s == nil { return r.leftAlone ? "Left as it is" : "Won’t be restored" }
+        var parts = [String]()
+        if let p = s.map(\.project), !p.isEmpty { parts.append(p) }
+        if let u = s?.updated { parts.append("last message " + relative(u)) }
+        if r.question && !r.questionAuto { parts.append("will ask a startup question") }
+        return parts.joined(separator: " · ")
+    }
+    func toggle(_ r: Live.PlanRow) {
+        if (picks[r.tty] ?? "").isEmpty {
+            let id = r.sid ?? r.candidates.first ?? ""
+            if id.isEmpty { choosing = r.tty; return }
+            picks[r.tty] = id
+            if r.leftAlone { Live.shared.setLeftAlone([r.tty], undo: true) }
+        } else { picks[r.tty] = "" }
+    }
+    func picker(_ r: Live.PlanRow, _ pick: String) -> some View {
+        Picker("", selection: Binding(get: { pick }, set: { v in
+            picks[r.tty] = v; choosing = nil
+            if !v.isEmpty && r.leftAlone { Live.shared.setLeftAlone([r.tty], undo: true) }
+        })) {
+            Text("Don’t restore this window").tag("")
+            if !r.candidates.isEmpty {
+                Section("Sessions from \(r.folder ?? "this folder")") { ForEach(r.candidates, id: \.self) { c in Text(title(c)).tag(c) } }
+            }
+            Section(r.candidates.isEmpty ? "Your sessions" : "Other sessions") {
+                ForEach(model.all.filter { !$0.running && !r.candidates.contains($0.id) }.sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }) { s in
+                    Text("\(s.title) · \(s.project)").tag(s.id)
                 }
             }
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 14).fill(T.panel2))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(T.line, lineWidth: 1))
-        .opacity(r.leftAlone && pick.isEmpty ? 0.6 : 1)
+        .labelsHidden()
     }
 
     func title(_ id: String) -> String { model.all.first { $0.id == id }?.title ?? "Unknown session" }

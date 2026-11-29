@@ -23,7 +23,7 @@ enum MenuBarIcon {
 struct MenuBarLabel: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
-        let attn = model.all.filter { $0.attention != nil }.count
+        let attn = model.all.filter { $0.needsYou }.count
         HStack(spacing: 3) {
             Image(nsImage: MenuBarIcon.image)
             if attn > 0 { Text("\(attn)").font(.system(size: 12, weight: .semibold)) }
@@ -40,8 +40,8 @@ struct MenuBarPanel: View {
     @FocusState private var searching: Bool
 
     var body: some View {
-        let needs = model.all.filter { $0.attention != nil }
-        let recent = model.all.filter { $0.attention == nil }.sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
+        let needs = model.all.filter { $0.needsYou }
+        let recent = model.all.filter { !$0.needsYou && !$0.automated }.sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
         let found = matches
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -105,7 +105,7 @@ struct MenuBarPanel: View {
 
     /// Live: go to its window. Otherwise: continue it in Terminal (and show it in the app).
     func open(_ s: SessionItem) {
-        if s.canFocus || s.attention?.tty != nil { model.focusWindow(s.id) }
+        if s.canFocus || (s.needsYou && s.attention?.tty != nil) { model.focusWindow(s.id) }
         else { showMain(); model.selection = s.id; model.resume(s.id) }
         q = ""
     }
@@ -148,7 +148,7 @@ struct MenuRow: View {
         .help(s.canFocus ? "Go to its window" : s.running ? "Open in Claude Desktop" : s.hasHome ? "Restore in its old window" : "Open & continue in Terminal")
     }
     @ViewBuilder var status: some View {
-        if s.attention != nil { label(T.attn, "Needs you") }
+        if s.needsYou { label(T.attn, "Needs you") }
         else if s.working { HStack(spacing: 4) { WorkingDots(color: .gold); Text(s.workVerb).font(.system(size: 11, weight: .semibold)).foregroundColor(T.goldText) }.fixedSize() }
         else if s.running { label(T.live, "Live") }
         else if hover { Text(s.canFocus ? "Go to window" : s.hasHome ? "Restore" : "Open & continue").font(.system(size: 11, weight: .semibold)).foregroundColor(.secondary) }

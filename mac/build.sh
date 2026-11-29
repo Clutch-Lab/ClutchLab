@@ -9,7 +9,7 @@ cd "$HERE"
 # (macOS then can't verify it, and blocks it from controlling Terminal until it's reopened).
 FINAL="dist/Clutch Lab.app"
 APP="build/stage/Clutch Lab.app"
-VERSION="${VERSION:-1.0.3}"
+VERSION="${VERSION:-1.0.4}"
 MIN_OS="13.3"
 ENGINE=("$ROOT/native/Sources/Core.swift" "$ROOT/native/Sources/Views.swift" "$ROOT/native/Sources/Search.swift" "$ROOT/native/Sources/Live.swift")
 
@@ -84,8 +84,8 @@ else sign_sparkle --sign -; codesign --force --sign - "$APP"; echo "Signed with 
 lipo -archs "$APP/Contents/MacOS/Clutch Lab" | sed 's/^/Architectures: /'
 RUN=""; if [ "$1" = "--run" ] || [ "$1" = "--dev" ]; then RUN=1; fi
 if [ -n "$RUN" ]; then
-  pkill -f "CLUTCH LAB.app/Contents/MacOS" 2>/dev/null || true
-  pkill -f "Clutch Lab.app/Contents/MacOS" 2>/dev/null || true
+  # only this build's own copy: never the installed app in /Applications
+  pkill -f "$PWD/$FINAL/Contents/MacOS" 2>/dev/null || true
   sleep 1
 fi
 rm -rf "$FINAL"; mv "$APP" "$FINAL"; APP="$FINAL"

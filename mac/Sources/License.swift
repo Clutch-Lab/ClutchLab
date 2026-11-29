@@ -176,25 +176,26 @@ final class License: ObservableObject {
 struct SupporterBadge: View {
     let badge: License.Badge
     var small = false
+    var scale: CGFloat = 1     // share cards draw it larger
     var body: some View {
-        let gold = Color(hex: "#f3d58a")!
-        HStack(spacing: small ? 5 : 6) {
+        let gold = Color(hex: "#f3d58a")!, k = scale
+        HStack(spacing: (small ? 5 : 6) * k) {
             if badge.isFounding {
-                FoundingGem(gold: gold).frame(width: small ? 13 : 15, height: small ? 13 : 15)
+                FoundingGem(gold: gold).frame(width: (small ? 13 : 15) * k, height: (small ? 13 : 15) * k)
                 switch badge {
                 case .founding(let n), .foundingTeam(let n):
                     (Text(badge == .foundingTeam(n) ? "Founding team " : "Founding member ").foregroundColor(gold) + Text("#\(n)").foregroundColor(.white))
                 default: EmptyView()
                 }
             } else {
-                Image(systemName: "heart.fill").font(.system(size: small ? 10 : 11.5, weight: .bold)).foregroundColor(Color(hex: "#ff4d5e")!)
+                Image(systemName: "heart.fill").font(.system(size: (small ? 10 : 11.5) * k, weight: .bold)).foregroundColor(Color(hex: "#ff4d5e")!)
                 Text("Supporter").foregroundColor(.white)
             }
         }
-        .font(.system(size: small ? 11.5 : 12.5, weight: .semibold)).lineLimit(1)
-        .padding(.horizontal, small ? 9 : 11).frame(height: small ? 24 : 28)
+        .font(.system(size: (small ? 11.5 : 12.5) * k, weight: .semibold)).lineLimit(1).fixedSize()
+        .padding(.horizontal, (small ? 9 : 11) * k).frame(height: (small ? 24 : 28) * k)
         .background(Capsule().fill(badge.isFounding ? Color(hex: "#0b0b0d")! : Color(hex: "#26262b")!))
-        .overlay(Capsule().stroke(badge.isFounding ? gold.opacity(0.35) : Color.white.opacity(0.08), lineWidth: 1))
+        .overlay(Capsule().stroke(badge.isFounding ? gold.opacity(0.35) : Color.white.opacity(0.08), lineWidth: k))
     }
 }
 
@@ -236,7 +237,8 @@ struct SupporterFooter: View {
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .help("Clutch Lab is free. Supporters get a badge and early features. Opens Settings.")
-        .padding(.leading, 12).padding(.top, 26)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 16)
     }
 }
 

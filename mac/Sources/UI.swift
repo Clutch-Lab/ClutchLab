@@ -459,7 +459,7 @@ struct Badge: View {
 struct StatusLabel: View {
     let s: SessionItem
     var body: some View {
-        if let a = s.attention { dot(T.attn, "Needs you").help(a.text) }
+        if let a = s.attention, s.needsYou { dot(T.attn, "Needs you").help(a.text) }
         else if s.working {
             HStack(spacing: 6) {
                 WorkingDots(color: .gold)
@@ -545,6 +545,7 @@ struct SidebarView: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
         let tree = model.tree
+        VStack(spacing: 0) {
         ScrollView {
             VStack(alignment: .leading, spacing: 2) {
                 NavRow(item: .all, title: "All sessions") { Image(systemName: "rectangle.stack") }.background(OverlayScrollers())
@@ -553,6 +554,7 @@ struct SidebarView: View {
                 NavRow(item: .live, title: "Live now") { Circle().fill(T.live).frame(width: 8, height: 8) }
                 NavRow(item: .terminal, title: "Terminal") { Image(systemName: "terminal") }
                 NavRow(item: .desktop, title: "Claude Desktop") { Image(systemName: "desktopcomputer") }
+                if model.count(.automated) > 0 { NavRow(item: .automated, title: "Automated") { Image(systemName: "gearshape.2") } }
                 NavRow(item: .activity, title: "Your activity", share: true) { Image(systemName: "square.grid.3x3") }
                 let pins = tree.filter(\.pinned)
                 if !pins.isEmpty {
@@ -561,9 +563,11 @@ struct SidebarView: View {
                 }
                 SideHeading(text: "Projects")
                 ForEach(tree.filter { !$0.pinned }) { ProjectRow(row: $0) }
-                SupporterFooter()
             }
             .padding(.horizontal, 12).padding(.top, 18).padding(.bottom, 30)
+        }
+        // pinned to the bottom-left corner; the list scrolls above it
+        SupporterFooter()
         }
     }
 }
@@ -699,11 +703,14 @@ struct SessionListView: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
         let list = model.visible
+        // Your sessions as cards; automated runs folded into one card per job, after them.
+        let mine = model.sidebar == .automated ? [] : list.filter { !$0.automated }
+        let jobs = AutomatedJob.group(list.filter(\.automated))
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
                     ListToolbar().background(OverlayScrollers())
-                    if !model.query.isEmpty { SearchHead(count: list.count) }
+                    if !model.query.isEmpty { SearchHead(count: mine.count + jobs.count) }
                     else {
                         ViewActions()
                         if model.restorable > 0 { RestoreBanner() }
@@ -712,23 +719,35 @@ struct SessionListView: View {
                         LoadingSessions().padding(.top, 70)
                     } else if list.isEmpty {
                         EmptyState()
+                    } else if model.sidebar == .automated {
+                        AutomatedIntro()
+                        ForEach(jobs) { j in JobCard(job: j) }
                     } else if !model.query.isEmpty || model.sortMode != "recent" {
-                        ForEach(list) { s in SessionCard(s: s).id(s.id) }
+                        ForEach(mine) { s in SessionCard(s: s).id(s.id) }
+                        jobSection(jobs)
                     } else {
-                        let favs = model.sidebar == .all ? list.filter(\.favorite) : []
+                        let favs = model.sidebar == .all ? mine.filter(\.favorite) : []
                         if !favs.isEmpty {
                             Plate(label: "Favorites", count: favs.count, star: true)
                             ForEach(favs) { s in SessionCard(s: s).id(s.id) }
                         }
-                        ForEach(groups(list.filter { !favs.contains($0) }), id: \.0) { g in
+                        ForEach(groups(mine.filter { !favs.contains($0) }), id: \.0) { g in
                             Plate(label: g.0, count: g.1.count)
                             ForEach(g.1) { s in SessionCard(s: s).id(s.id) }
                         }
+                        jobSection(jobs)
                     }
                 }
                 .padding(.horizontal, 26).padding(.bottom, 60)
             }
             .onChange(of: model.selection) { id in if let id { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id) } } }
+        }
+    }
+
+    @ViewBuilder func jobSection(_ jobs: [AutomatedJob]) -> some View {
+        if !jobs.isEmpty {
+            Plate(label: "Automated", count: jobs.count)
+            ForEach(jobs) { j in JobCard(job: j) }
         }
     }
 
@@ -769,8 +788,72 @@ struct ListToolbar: View {
     var title: String {
         switch model.sidebar {
         case .attention: return "Needs attention"; case .favorites: return "Favorites"; case .live: return "Live now"
-        case .terminal: return "Terminal"; case .desktop: return "Claude Desktop"; default: return "All sessions"
+        case .terminal: return "Terminal"; case .desktop: return "Claude Desktop"; case .automated: return "Automated"; default: return "All sessions"
         }
+    }
+}
+
+/// Runs of one scheduled job or script: same folder, same opening prompt.
+struct AutomatedJob: Identifiable {
+    let id: String, runs: [SessionItem]
+    var latest: SessionItem { runs[0] }
+    static func key(_ s: SessionItem) -> String { s.cwd + "\u{1f}" + String(s.autoTitle.prefix(80)) }
+    static func group(_ list: [SessionItem]) -> [AutomatedJob] {
+        var order: [String] = [], by: [String: [SessionItem]] = [:]
+        for s in list.sorted(by: { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }) {
+            let k = key(s)
+            if by[k] == nil { order.append(k) }
+            by[k, default: []].append(s)
+        }
+        return order.map { AutomatedJob(id: $0, runs: by[$0]!) }
+    }
+}
+
+struct AutomatedIntro: View {
+    var body: some View {
+        Text("Sessions started by a schedule or a script (like claude -p), not by you. They’re kept here so your lists, activity and share cards only show your own work.")
+            .font(.system(size: 13)).foregroundColor(T.muted).fixedSize(horizontal: false, vertical: true).padding(.bottom, 4)
+    }
+}
+
+/// One card per job instead of one per run; open it to see the runs.
+struct JobCard: View {
+    let job: AutomatedJob
+    @State private var open = false
+    @State private var showAll = false
+    @State private var hover = false
+    var body: some View {
+        let s = job.latest, n = job.runs.count
+        VStack(alignment: .leading, spacing: 8) {
+            Button { withAnimation(.easeOut(duration: 0.15)) { open.toggle() } } label: {
+                HStack(alignment: .top, spacing: 14) {
+                    ProjectIcon(cwd: s.cwd, name: s.project, size: 26).padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(s.title).font(.system(size: 15.5, weight: .semibold)).kerning(-0.2).lineLimit(1)
+                        HStack(spacing: 12) {
+                            Label("\(n) run\(n == 1 ? "" : "s")", systemImage: "gearshape.2").font(.system(size: 12.5, weight: .semibold)).foregroundColor(T.goldText)
+                            Text(s.project).font(.system(size: 12.5)).foregroundColor(T.muted)
+                            Text("last run \(relative(s.updated))").font(.system(size: 12.5)).foregroundColor(T.muted)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: open ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundColor(T.muted).padding(.top, 4)
+                }
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if open {
+                VStack(spacing: 8) {
+                    ForEach(showAll ? job.runs : Array(job.runs.prefix(10))) { r in SessionCard(s: r).id(r.id) }
+                    if n > 10 && !showAll {
+                        Quick(label: "Show all \(n) runs") { showAll = true }
+                    }
+                }.padding(.top, 6)
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 14)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(T.panel))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(hover ? T.lineStrong : T.line, lineWidth: 1))
+        .onHover { hover = $0 }
     }
 }
 
@@ -806,8 +889,8 @@ struct ViewActions: View {
                 Quick(label: "Copy path", icon: "doc.on.doc", help: "Copy \(path)") { model.copy(path) }
                 if inFocus { FocusPill(on: true, help: "In focus. Click to minimize this project’s windows") { model.windowsAction("unfocus", path) } }
                 else {
-                    Quick(label: model.focus.isEmpty ? "Focus" : "Add to focus", icon: "viewfinder",
-                          help: model.focus.isEmpty ? "Bring every open session in this project to the front and minimize the rest" : "Bring this project’s sessions to the front too") { model.windowsAction("focus", path) }
+                    Quick(label: "Focus", icon: "viewfinder",
+                          help: "Bring every open session in this project to the front and minimize the rest. ⌥-click to add it to what’s already in focus") { model.windowsAction("focus", path) }
                 }
                 Quick(label: "Minimize", icon: "minus", help: "Minimize this project’s Terminal windows") { model.windowsAction("minimize", path) }
                 Quick(label: "Share", icon: "arrowshape.turn.up.right", help: "Make a shareable card for this project") { model.sheet = .share(path) }
@@ -822,33 +905,45 @@ struct RestoreBanner: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
         let total = model.restorable
-        if let sc = model.scope {
+        if let b = model.bulk {
+            // Restoring right now: progress, no buttons.
+            HStack(spacing: 12) {
+                ProgressView().controlSize(.small)
+                Text("Restoring \(min(b.finished + 1, b.total)) of \(b.total)…").font(.system(size: 14, weight: .semibold))
+                Text("Each session reopens in its own window. You can keep using Clutch Lab meanwhile.").font(.system(size: 13)).foregroundColor(.white.opacity(0.7))
+                Spacer()
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 16).padding(.vertical, 14)
+            .background(RoundedRectangle(cornerRadius: 16).fill(T.sign))
+            .padding(.vertical, 6)
+        } else if let sc = model.scope {
             // Inside a project: talk about this project's windows. Others get a quiet line, not a big banner.
             let n = model.restorableCount(in: sc.path, inside: sc.inside)
             let name = sc.inside ? Names.folder(sc.path) : (model.all.first { $0.cwd == sc.path }?.project ?? Names.project(sc.path))
             let others = total - n
             if n > 0 {
                 big(title: n == 1 ? "1 of \(name)’s windows came back after a restart" : "\(n) of \(name)’s windows came back after a restart",
-                    sub: "Claude isn’t running in \(n == 1 ? "it" : "them") yet. Restore when you’re ready to jump back in, from the card below or here.",
-                    button: "Review & restore \(n)", scope: sc.path,
-                    more: others > 0 ? "\(others) more in other projects" : nil)
+                    sub: "Claude isn’t running in \(n == 1 ? "it" : "them") yet.",
+                    n: n, scope: sc.path, more: others > 0 ? "\(others) more in other projects" : nil)
             } else if others > 0 {
                 HStack(spacing: 8) {
                     Text("↩").font(.system(size: 12, weight: .bold)).foregroundColor(T.muted)
                     Text("\(others) window\(others == 1 ? "" : "s") from other projects came back after a restart").font(.system(size: 12.5)).foregroundColor(T.muted)
+                    Quick(label: "Restore all", icon: "arrow.counterclockwise") { model.restoreAllNow() }
                     Quick(label: "Review") { model.openRestore(scope: nil) }
                     Spacer()
                 }
                 .padding(.vertical, 2)
             }
         } else if total > 0 {
-            big(title: "\(total) Terminal window\(total == 1 ? "" : "s") came back after your computer restarted",
-                sub: "Claude isn’t running in \(total == 1 ? "it" : "them") yet. Restore each one when you’re ready to jump back in, from its card, or review them all here.",
-                button: "Review & restore", scope: nil, more: nil)
+            big(title: "\(total) Terminal window\(total == 1 ? "" : "s") came back after your restart",
+                sub: "Claude isn’t running in \(total == 1 ? "it" : "them") yet. Restore all brings every session back in its own window.",
+                n: total, scope: nil, more: nil)
         }
     }
 
-    func big(title: String, sub: String, button: String, scope: String?, more: String?) -> some View {
+    func big(title: String, sub: String, n: Int, scope: String?, more: String?) -> some View {
         HStack(spacing: 14) {
             Text("↩").font(.system(size: 17, weight: .bold)).foregroundColor(Color(hex: "#111")).frame(width: 34, height: 34).background(Circle().fill(Color.gold))
             VStack(alignment: .leading, spacing: 2) {
@@ -862,9 +957,18 @@ struct RestoreBanner: View {
             }
             Spacer(minLength: 8)
             Button { model.openRestore(scope: scope) } label: {
-                Text(button).font(.system(size: 13, weight: .semibold)).foregroundColor(Color(hex: "#111"))
-                    .padding(.horizontal, 12).padding(.vertical, 7).background(RoundedRectangle(cornerRadius: 9).fill(.white))
-            }.buttonStyle(.plain)
+                Text("Review").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(.white.opacity(0.35), lineWidth: 1))
+            }.buttonStyle(.plain).help("Pick which windows to restore")
+            Button { model.restoreAllNow(scope: scope) } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.counterclockwise").font(.system(size: 12, weight: .bold))
+                    Text(n == 1 ? "Restore" : "Restore all \(n)").font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundColor(Color(hex: "#111"))
+                .padding(.horizontal, 12).padding(.vertical, 7).background(RoundedRectangle(cornerRadius: 9).fill(.white))
+            }.buttonStyle(.plain).help("Bring every session back in its own window. Windows Clutch Lab isn’t sure about wait for you")
         }
         .foregroundColor(.white)
         .padding(.horizontal, 16).padding(.vertical, 14)
@@ -974,7 +1078,7 @@ struct SessionCard: View {
                             Image(systemName: "star.fill").font(.system(size: 15)).foregroundColor(s.favorite ? .gold : T.lineStrong)
                         }.buttonStyle(.plain).help(s.favorite ? "Remove from favorites (F)" : "Add to favorites (F)")
                     }
-                    if s.attention?.tty != nil || s.canFocus { GoArrow(s: s) }
+                    if (s.needsYou && s.attention?.tty != nil) || s.canFocus { GoArrow(s: s) }
                 }
                 .frame(height: 22)
             }
@@ -1086,6 +1190,11 @@ struct CardMeta: View {
                 }
                 .buttonStyle(.plain).fixedSize().help("This session’s @ name. Type it in another Claude session to send it a message. Click to copy")
             }
+            // How much happened here: your messages in the session (where you did the heavy lifting).
+            if s.userTurns > 0 {
+                Label("\(s.userTurns) message\(s.userTurns == 1 ? "" : "s")", systemImage: "text.bubble").font(.system(size: 12, weight: .medium)).foregroundColor(T.muted)
+                    .frame(height: 22).fixedSize().help("You sent \(s.userTurns) message\(s.userTurns == 1 ? "" : "s") in this session")
+            }
             if let t = s.tab, let n = s.tabs {
                 Label("Tab \(t) of \(n)", systemImage: "rectangle.split.2x1").font(.system(size: 12, weight: .medium)).foregroundColor(T.muted).frame(height: 22).fixedSize()
                     .help(s.tabMates.isEmpty ? "Shares its Terminal window with \(n - 1) other tab\(n == 2 ? "" : "s")" : "Same window as " + s.tabMates.map { "“\($0)”" }.joined(separator: ", "))
@@ -1100,7 +1209,7 @@ struct GoArrow: View {
     let s: SessionItem
     @State private var hover = false
     var body: some View {
-        let c: Color = s.attention != nil ? T.attn : T.live
+        let c: Color = s.needsYou ? T.attn : T.live
         Button { model.focusWindow(s.id) } label: {
             Image(systemName: "arrow.up.right").font(.system(size: 12, weight: .bold)).foregroundColor(.white)
                 .frame(width: 26, height: 26).background(Circle().fill(c.opacity(hover ? 1 : 0.88)))
@@ -1145,7 +1254,7 @@ struct FocusToggle: View {
     let s: SessionItem
     var body: some View {
         let on = model.sessionInFocus(s.id)
-        FocusPill(on: on, help: on ? "In focus. Click to minimize its window" : model.focus.isEmpty ? "Bring this session to the front and minimize every other window" : "Bring this session to the front too") {
+        FocusPill(on: on, help: on ? "In focus. Click to minimize its window" : "Bring this session to the front and minimize every other window. ⌥-click to add it to what’s already in focus") {
             model.toggleSessionFocus(s.id)
         }
     }
@@ -1156,7 +1265,7 @@ struct QuickAction: View {
     @EnvironmentObject var model: AppModel
     let s: SessionItem, hover: Bool
     var body: some View {
-        if s.attention?.tty != nil || s.canFocus || s.running || !s.cwdExists { EmptyView() }   // go-to-window is the arrow after the star
+        if (s.needsYou && s.attention?.tty != nil) || s.canFocus || s.running || !s.cwdExists { EmptyView() }   // go-to-window is the arrow after the star
         else if s.hasHome {
             // Its old window came back after a restart, but Claude isn't running in it: look first, or pick it back up.
             // One button. Peeking at the old window first is in the right-click menu (Show Window).

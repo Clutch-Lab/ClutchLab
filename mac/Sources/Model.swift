@@ -10,6 +10,11 @@ struct ArtifactLink: Equatable, Hashable { let url: String, title: String, desc:
 struct Attention: Equatable { let kind: String, text: String, tty: String?, label: String?, options: [String], risky: Bool, remembered: Bool }
 
 struct SessionItem: Identifiable, Equatable {
+    /// Its reopened window is just asking a shell startup question (not Claude): Restore handles that, so it isn't "needs you".
+    var shellAtHome: Bool { hasHome && !running && attention?.kind == "shell" }
+    var needsYou: Bool { attention != nil && !shellAtHome }
+    /// Started by a schedule or script (claude -p, the Agent SDK), not by you.
+    var automated: Bool { source == "auto" }
     let id: String, title: String, autoTitle: String, project: String, folder: String, cwd: String, source: String
     let updated: Date?, started: Date?, userTurns: Int, favorite: Bool, note: String, branch: String?, cost: Double?
     let handle: String?
@@ -65,19 +70,19 @@ struct SessionItem: Identifiable, Equatable {
 }
 
 enum SidebarItem: Hashable {
-    case all, attention, favorites, live, terminal, desktop, activity
+    case all, attention, favorites, live, terminal, desktop, automated, activity
     case project(String), group(String)
     var key: String {
         switch self {
         case .all: return "all"; case .attention: return "attn"; case .favorites: return "fav"; case .live: return "live"
-        case .terminal: return "terminal"; case .desktop: return "desktop"; case .activity: return "activity"
+        case .terminal: return "terminal"; case .desktop: return "desktop"; case .automated: return "auto"; case .activity: return "activity"
         case .project(let p): return "p:" + p; case .group(let g): return "g:" + g
         }
     }
     static func from(_ k: String) -> SidebarItem {
         switch k {
         case "attn": return .attention; case "fav": return .favorites; case "live": return .live; case "terminal": return .terminal
-        case "desktop": return .desktop; case "activity": return .activity
+        case "desktop": return .desktop; case "auto": return .automated; case "activity": return .activity
         default:
             if k.hasPrefix("p:") { return .project(String(k.dropFirst(2))) }
             if k.hasPrefix("g:") { return .group(String(k.dropFirst(2))) }
@@ -148,6 +153,85 @@ final class AppModel: ObservableObject {
         restorableIn.filter { inside ? ($0 == path || $0.hasPrefix(path + "/")) : $0 == path }.count
     }
     func openRestore(scope: String?) { restoreScope = scope; sheet = .restore }
+
+    // MARK: Restore all, straight from the banner (no popup), and automatic restore after a restart
+
+    struct BulkRestore { let total: Int, unsure: Int; var started = 0, questions = 0, failed = 0
+        var finished: Int { started + questions + failed }
+        mutating func add(_ o: Live.RestoreOutcome) { switch o { case .started: started += 1; case .question: questions += 1; case .failed: failed += 1 } }
+    }
+    @Published var bulk: BulkRestore?
+    /// Settings: bring every confidently matched window back as soon as Clutch Lab finds it after a restart.
+    @Published var autoRestore = UserDefaults.standard.bool(forKey: "restore.auto") {
+        didSet { UserDefaults.standard.set(autoRestore, forKey: "restore.auto") }
+    }
+    private var autoTried: Set<String> = []      // windows automatic restore already tried (never retried this launch)
+
+    /// Restores every window matched by its conversation (in a project, if given). Guesses and windows you
+    /// left alone wait for Review. Progress shows on the banner; one summary at the end.
+    func restoreAllNow(scope: String? = nil, auto: Bool = false) {
+        guard bulk == nil else { return }
+        let tried = autoTried
+        work.async {
+            let plan = Live.shared.restorePlan(fresh: false)
+            let rows = plan.filter { r in
+                if r.leftAlone { return false }
+                if auto && (tried.contains(r.tty) || r.restoredAt == nil) { return false }   // auto: only windows macOS reopened
+                guard let p = scope else { return true }
+                guard let cwd = r.sid.flatMap({ Index.shared[$0]?.cwd }) else { return false }
+                return cwd == p || cwd.hasPrefix(p + "/")
+            }
+            var seen = Set<String>()
+            let picks = rows.filter { $0.how == "sure" && $0.sid != nil && seen.insert($0.sid!).inserted }.map { (tty: $0.tty, sid: $0.sid!) }
+            let unsure = rows.count - picks.count
+            DispatchQueue.main.async {
+                if auto { self.autoTried.formUnion(rows.map(\.tty)) }
+                if picks.isEmpty { if !auto { self.openRestore(scope: scope) }; return }
+                self.bulk = BulkRestore(total: picks.count, unsure: unsure)
+                self.work.async {
+                    do {
+                        _ = try Live.shared.restore(picks) { tty, outcome in
+                            DispatchQueue.main.async {
+                                if case .started = outcome { self.forgetHome(picks.first { $0.tty == tty }?.sid) }
+                                self.bulk?.add(outcome)
+                                if let b = self.bulk, b.finished >= b.total { self.finishBulk(b, auto: auto) }
+                            }
+                        }
+                    } catch {
+                        DispatchQueue.main.async { self.bulk = nil; self.show(error.localizedDescription); self.updateRestorable() }
+                    }
+                }
+            }
+        }
+    }
+    private func finishBulk(_ b: BulkRestore, auto: Bool) {
+        bulk = nil
+        var parts = [(auto ? "Restored automatically: " : "") + "\(b.started) of \(b.total) back"]
+        if b.questions > 0 { parts.append("\(b.questions) waiting on a question") }
+        if b.failed > 0 { parts.append("\(b.failed) couldn’t be restored") }
+        if b.unsure > 0 { parts.append("\(b.unsure) to check") }
+        let review = b.questions + b.failed + b.unsure > 0
+        refresh(); updateRestorable()
+        // After a couple of manual Restore alls, offer to do it automatically (once).
+        let d = UserDefaults.standard
+        if !auto && !autoRestore && !d.bool(forKey: "restore.autoOffered") {
+            let n = d.integer(forKey: "restore.allCount") + 1; d.set(n, forKey: "restore.allCount")
+            if n >= 2 && !review {
+                d.set(true, forKey: "restore.autoOffered")
+                show(parts.joined(separator: " · ") + ". Do this automatically after every restart?", actions: [
+                    ToastAction(label: "Turn on") { self.autoRestore = true; self.show("Turned on. Change it anytime in Settings → Windows from your restart") },
+                    ToastAction(label: "Not now") {}
+                ])
+                return
+            }
+        }
+        show(parts.joined(separator: " · "), actions: review ? [ToastAction(label: "Review") { self.openRestore(scope: nil) }] : [])
+    }
+    /// Called whenever the count of waiting windows changes: automatic restore, if it's on.
+    func maybeAutoRestore() {
+        guard autoRestore, restorable > 0, bulk == nil, sheet == nil else { return }
+        restoreAllNow(auto: true)
+    }
     /// Recount only the windows waiting to be restored (no full refresh), so the banner changes right away.
     /// Its old window was closed or restored: update the card now instead of after the next full refresh.
     func forgetHome(_ sid: String?) {
@@ -160,7 +244,7 @@ final class AppModel: ObservableObject {
             let n = Live.shared.restorableCount
             let alone = Live.shared.leftAlone
             let where_ = Live.shared.restorable().filter { !alone.contains($0.key) }.map { t in t.sid.flatMap { Index.shared[$0]?.cwd } ?? "" }
-            DispatchQueue.main.async { self.restorable = n; self.restorableIn = where_ }
+            DispatchQueue.main.async { self.restorable = n; self.restorableIn = where_; self.maybeAutoRestore() }
         }
     }
     @Published var focus: [FocusChip] = []
@@ -313,6 +397,7 @@ final class AppModel: ObservableObject {
                 self.all = everything
                 self.restorable = restorable
                 self.restorableIn = restorableIn
+                self.maybeAutoRestore()
                 self.focus = focusIds.compactMap { id in everything.first { $0.id == id }.map { FocusChip(id: id, label: $0.title, cwd: $0.cwd) } }
                 self.focusHidden = hidden
                 let wasReady = self.ready
@@ -325,7 +410,7 @@ final class AppModel: ObservableObject {
                 if let last = notes.last { self.notesSince = last.at }
                 for (i, n) in notes.enumerated() { DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 3.5) { self.showNote(n) } }
                 if !q.isEmpty && q == self.query && self.selection == nil, let first = res.first { self.selection = first.id }
-                let attn = everything.filter { $0.attention != nil }.count
+                let attn = everything.filter { $0.needsYou }.count
                 NSApp.dockTile.badgeLabel = attn > 0 ? "\(attn)" : nil
                 then?()
             }
@@ -381,13 +466,17 @@ final class AppModel: ObservableObject {
     var settings: JSON { _ = revision; return Store.shared.settings }
 
     func filtered(_ list: [SessionItem], _ v: SidebarItem) -> [SessionItem] {
+        // Automated runs live under Automated only (they still count if one is live or needs you).
+        let mine = list.filter { !$0.automated }
         switch v {
-        case .all, .activity: return list
-        case .attention: return list.filter { $0.attention != nil }
-        case .favorites: return list.filter(\.favorite)
+        case .all, .activity: return mine
+        case .attention: return list.filter { $0.needsYou }
+        case .favorites: return mine.filter(\.favorite)
         case .live: return list.filter(\.running)
-        case .terminal: return list.filter { $0.source == "terminal" }
-        case .desktop: return list.filter { $0.source == "desktop" }
+        case .terminal: return mine.filter { $0.source == "terminal" }
+        case .desktop: return mine.filter { $0.source == "desktop" }
+        case .automated: return list.filter(\.automated)
+        // Project pages include their automated runs (shown as one card per job at the bottom).
         case .project(let c): return list.filter { $0.cwd == c }
         case .group(let g): return list.filter { $0.cwd.hasPrefix(g + "/") }
         }
@@ -403,7 +492,7 @@ final class AppModel: ObservableObject {
             let hits = all.filter { ($0.handle ?? "").lowercased().hasPrefix(q) }
             if !hits.isEmpty { return hits }
         }
-        if !query.isEmpty { return results }
+        if !query.isEmpty { return results }   // automated runs come back too, folded into one card per job
         let list = filtered(all, sidebar)
         let byRecent: (SessionItem, SessionItem) -> Bool = { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
         switch sortMode {
@@ -443,7 +532,10 @@ final class AppModel: ObservableObject {
     var tree: [TreeRow] {
         _ = revision
         var info: [String: (name: String, n: Int, last: Date)] = [:]
+        // A project's count: your sessions, plus one per automated job (not one per run).
+        var jobs: [String: Set<String>] = [:]
         for s in all {
+            if s.automated { if jobs[s.cwd, default: []].insert(AutomatedJob.key(s)).inserted == false { continue } }
             let cur = info[s.cwd]
             info[s.cwd] = (s.project, (cur?.n ?? 0) + 1, max(cur?.last ?? .distantPast, s.updated ?? .distantPast))
         }
@@ -475,7 +567,7 @@ final class AppModel: ObservableObject {
         var kids: [String: [String]] = [:]
         for n in nodes { if let p = parent(n) { kids[p, default: []].append(n) } }
         func last(_ n: String) -> Date { ([info[n]?.last ?? .distantPast] + (kids[n] ?? []).map(last)).max()! }
-        func count(_ n: String) -> Int { cand.contains(n) ? all.filter { $0.cwd.hasPrefix(n + "/") }.count : info[n]?.n ?? 0 }
+        func count(_ n: String) -> Int { cand.contains(n) ? info.filter { $0.key.hasPrefix(n + "/") }.reduce(0) { $0 + $1.value.n } : info[n]?.n ?? 0 }
         func walk(_ n: String, _ depth: Int) {
             let ks = kids[n] ?? []
             let fold = ks.isEmpty ? "" : (folded.contains(n) ? "shut" : "open")
@@ -574,7 +666,21 @@ final class AppModel: ObservableObject {
         let v = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if v == s.title { return }
         updateState(id) { st in if v.isEmpty || v == s.autoTitle { st.removeValue(forKey: "name") } else { st["name"] = v.prefixChars(500) } }
-        show(v.isEmpty ? "Name reset" : "Renamed", cwd: s.cwd)
+        let label = v.isEmpty ? s.autoTitle : v
+        switch settings["tabNames"] as? Bool {
+        case nil where !v.isEmpty:
+            // First rename: ask before Clutch Lab ever touches a Terminal tab's label.
+            show("Renamed. Also show your session names on their Terminal tabs? Only the tab’s label changes, and Claude may replace it while it runs.", cwd: s.cwd, actions: [
+                ToastAction(label: "Yes, name my tabs") { self.setSetting("tabNames", true); self.work.async { Live.shared.labelTab(id, label) }
+                    self.show("Tabs will show your names. Change it anytime in Settings → Terminal tab names") },
+                ToastAction(label: "No, only here") { self.setSetting("tabNames", false) }
+            ])
+        case true?:
+            work.async { Live.shared.labelTab(id, label) }
+            show(v.isEmpty ? "Name reset" : "Renamed, on its tab too", cwd: s.cwd)
+        default:
+            show(v.isEmpty ? "Name reset" : "Renamed", cwd: s.cwd)
+        }
     }
     private func updateState(_ id: String, _ f: (inout JSON) -> Void) {
         var st = (Store.shared.get(id) as? JSON) ?? [:]
@@ -718,11 +824,12 @@ final class AppModel: ObservableObject {
             guard let path else { return }
             let name = all.first { $0.cwd == path }?.project ?? Names.folder(path)
             if action == "unfocus" { focusAction("unfocus", focus.filter { $0.cwd == path || $0.cwd.hasPrefix(path + "/") }.map(\.id), label: name); return }
+            let add = NSEvent.modifierFlags.contains(.option)   // read at the click, before the lookup
             work.async {
                 let ids = Live.shared.openSessions(in: path)
                 DispatchQueue.main.async {
                     if ids.isEmpty { self.show("None of \(name)’s sessions are open in a Terminal window right now"); return }
-                    self.focusAction("focus", ids, label: name)
+                    self.focusAction("focus", ids, label: name, add: add)
                 }
             }
         default:
@@ -741,17 +848,18 @@ final class AppModel: ObservableObject {
     }
 
     /// Focus: these sessions in front, every other Terminal window minimized. Focusing another adds it.
-    func focusAction(_ action: String, _ ids: [String], label: String) {
+    func focusAction(_ action: String, _ ids: [String], label: String, add: Bool? = nil) {
         guard !ids.isEmpty else { return }
-        if sheet == nil, Permissions.terminal(ask: false) == .notAsked { withTerminal { self.focusAction(action, ids, label: label) }; return }
+        let add = add ?? NSEvent.modifierFlags.contains(.option)   // ⌥-click adds to focus; a plain click focuses only this
+        if sheet == nil, Permissions.terminal(ask: false) == .notAsked { withTerminal { self.focusAction(action, ids, label: label, add: add) }; return }
         let short = label.count > 42 ? String(label.prefix(40)) + "…" : label
         let had = focus.count
         work.async {
             do {
-                if action == "focus" { _ = try Live.shared.focus(ids) } else { _ = try Live.shared.unfocus(ids) }
+                if action == "focus" { _ = try Live.shared.focus(ids, add: add) } else { _ = try Live.shared.unfocus(ids) }
                 DispatchQueue.main.async {
                     let showAll = [ToastAction(label: "Show all") { self.windowsAction("showall", nil) }]
-                    if action == "focus" { self.show(had > 0 ? "Added \(short) to focus" : "Focused on \(short)", actions: showAll) }
+                    if action == "focus" { self.show(add && had > 0 ? "Added \(short) to focus" : "Focused on \(short). Everything else is minimized", actions: showAll) }
                     else { self.show("\(short) out of focus", actions: showAll) }
                     self.refresh()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.refresh() }   // after the rest finish minimizing

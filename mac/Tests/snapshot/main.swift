@@ -26,7 +26,7 @@ Task { @MainActor in
         let first = free.first?.cwd ?? ""
         let mine = free.filter { $0.cwd == first }.prefix(2), other = free.filter { $0.cwd != first }.prefix(3)
         let tabs = (Array(mine) + Array(other)).enumerated().map { i, s in
-            HomeTab(tty: "/dev/ttys09\(i)", ctitle: "", window: s.title, tab: 1, tabs: 1, restoredAt: "Nov 23 at 9:02 AM", folder: Names.folder(s.cwd), claude: true, sid: s.id, how: "sure") }
+            HomeTab(tty: "/dev/ttys09\(i)", ctitle: "", window: s.title, tab: 1, tabs: 1, restoredAt: "Nov 23 at 9:02 AM", folder: Names.folder(s.cwd), claude: true, sid: s.id, how: i == 3 ? "folder" : "sure") }
         LiveState.shared.homes = Dictionary(uniqueKeysWithValues: tabs.map { ($0.sid!, $0.tty) })
         Live.shared.testTabs(tabs)
         LiveState.shared.windows = [["/dev/ttys090", "/dev/ttys091"]]   // the first two share one window
@@ -62,6 +62,8 @@ Task { @MainActor in
         let a = Activity.summary()
         // the exported image itself, exactly as Copy/Save/Share make it
         var o = CardOptions(); o.tf = opt("tf") ?? "7d"; o.theme = opt("theme") ?? "midnight"; o.name = "Builder"; o.kind = opt("kind") ?? "activity"
+        if let b = opt("badge") { let n = Int(b.split(separator: ":").last ?? "") ?? 1; o.badge = b.hasPrefix("founding") ? .founding(n) : b == "supporter" ? .supporter : nil }
+        if let pr = opt("project") { o.project = "/demo"; o.name = pr; o.by = "Builder" }
         let p = makePeriod(a, tf: o.tf, cwdOf: { id in model.all.first { $0.id == id }?.cwd })
         let r = ImageRenderer(content: ShareCardView(p: p, o: o, streakDays: a.streak, f: FocusStats(a))); r.scale = 1
         try! NSBitmapImageRep(cgImage: r.cgImage!).representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out))

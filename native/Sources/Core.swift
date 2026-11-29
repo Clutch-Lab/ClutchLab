@@ -3,7 +3,13 @@ import Foundation
 // MARK: - Paths & JSON helpers
 
 enum Paths {
-    static let home = FileManager.default.homeDirectoryForCurrentUser
+    static let home: URL = {
+        #if CLUTCH_DEV
+        // Screenshot tests only: a pretend home folder with made-up sessions.
+        if let h = ProcessInfo.processInfo.environment["CLUTCH_TEST_HOME"] { return URL(fileURLWithPath: h) }
+        #endif
+        return FileManager.default.homeDirectoryForCurrentUser
+    }()
     static let projects = home.appendingPathComponent(".claude/projects")
     static let runDir = home.appendingPathComponent(".claude/sessions")
     static let data = home.appendingPathComponent(".clutch")
@@ -104,7 +110,7 @@ struct Session {
 }
 
 enum Parser {
-    static let cacheVersion = 6
+    static let cacheVersion = 7   // 7: automated sessions (entrypoint sdk-*)
     static let uuid = re("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
     static let noise = ["<local-command", "<command-", "Caveat:", "<system-reminder", "[Request interrupted"]
     static let localURL = re("(?:https?://)?(?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0):(\\d{2,5})(?![\\d])(/[A-Za-z0-9_\\-./]*)?")
@@ -252,6 +258,8 @@ final class ParseState {
         if let c = nonEmpty(d["cwd"] as? String), meta["cwd"] is NSNull { meta["cwd"] = c }
         if let b = nonEmpty(d["gitBranch"] as? String) { meta["branch"] = b }
         if d["entrypoint"] as? String == "claude-desktop" { meta["source"] = "desktop" }
+        // Started by a script or schedule (claude -p, the Agent SDK), not by a person: kept apart under Automated.
+        if let e = d["entrypoint"] as? String, e.hasPrefix("sdk-") { meta["source"] = "auto" }
         let ts = d["timestamp"] as? String
         if let ts, !ts.isEmpty {
             if meta["started"] is NSNull { meta["started"] = ts }
