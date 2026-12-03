@@ -522,7 +522,7 @@ struct ShareSheet: View {
         .onAppear { currentProject = project; setup() }
     }
 
-    /// Every project, even ones tucked inside a folded group in the sidebar. Nested ones read "Support Chops › Dispute App".
+    /// Every project, even ones tucked inside a folded group in the sidebar. Nested ones read "Clients › Bakery site".
     var allProjects: [(path: String, label: String)] {
         var last: [String: Date] = [:]
         for s in model.all { last[s.cwd] = max(last[s.cwd] ?? .distantPast, s.updated ?? .distantPast) }
@@ -601,8 +601,8 @@ struct ShareSheet: View {
                         else { ZStack { Color.gold; Text(o.avatar.isEmpty ? String((o.name.isEmpty ? "B" : o.name).prefix(1)).uppercased() : o.avatar).font(.system(size: 20, weight: .heavy)).foregroundColor(Color(hex: "#111")) } }
                     } onImage: { pic in o.photo = pic.0; model.setPhoto(pic) }
                 }
-                field(currentProject != nil ? "Name on the card" : "Name or handle", text: $o.name, placeholder: "e.g. Keisha", limit: 22)
-                if currentProject != nil { field("Made by (optional)", text: $o.by, placeholder: "e.g. Keisha", limit: 20) }
+                field(currentProject != nil ? "Name on the card" : "Name or handle", text: $o.name, placeholder: "e.g. Sam", limit: 22)
+                if currentProject != nil { field("Made by (optional)", text: $o.by, placeholder: "e.g. Sam", limit: 20) }
                 if let b = o.badge {
                     HStack(spacing: 10) {
                         Toggle("", isOn: $o.showBadge).labelsHidden().toggleStyle(.switch).controlSize(.small)

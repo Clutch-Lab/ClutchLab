@@ -36,6 +36,7 @@ done
 lipo -create build/clutch-*(N) -output "$APP/Contents/MacOS/Clutch Lab"
 # Dev builds and test installers (TEST_BUILD=1) get the black icon, so they're never mistaken for the real app.
 ICON="icon.icns"; if [ "$1" = "--dev" ] || [ -n "$TEST_BUILD" ]; then ICON="icon-test.icns"; fi
+[ -f "$ROOT/build_assets/$ICON" ] || ICON="icon.icns"   # the test icon isn't in the public repo
 cp "$ROOT/build_assets/$ICON" "$APP/Contents/Resources/AppIcon.icns"
 mkdir -p "$APP/Contents/Frameworks" && ditto "$HERE/vendor/Sparkle/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 
