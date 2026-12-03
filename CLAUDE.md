@@ -31,7 +31,7 @@ Source builds don't update themselves. To get the latest version:
 ```sh
 git pull
 ```
-If they downloaded a .zip instead of cloning, they need the newest code from https://github.com/Clutch-Lab/clutchlab-mac. Then repeat steps 3 and 4.
+If they downloaded a .zip instead of cloning, they need the newest code from https://github.com/Clutch-Lab/ClutchLab. Then repeat steps 3 and 4.
 
 ## Rules
 
